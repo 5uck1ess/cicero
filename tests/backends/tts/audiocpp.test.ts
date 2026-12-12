@@ -73,16 +73,16 @@ test("sequential renders reuse one fingerprinted held reference lease", async ()
     backend: "audiocpp",
     refAudio: reference,
     referenceCacheRoot: referenceCacheRoot(reference),
-  }) as AudioCppProvider & { heldReferences: Map<string, AudioCppReferenceLease> };
+  });
 
   await provider.generateAudio("first");
-  const firstLease = provider.heldReferences.values().next().value as AudioCppReferenceLease;
+  const firstLease = provider["heldReferences"].values().next().value as AudioCppReferenceLease;
   expect(await firstLease.isCurrent()).toBe(true);
   await provider.generateAudio("second");
 
-  const secondLease = provider.heldReferences.values().next().value as AudioCppReferenceLease;
+  const secondLease = provider["heldReferences"].values().next().value as AudioCppReferenceLease;
   expect(secondLease).toBe(firstLease);
-  expect(provider.heldReferences.size).toBe(1);
+  expect(provider["heldReferences"].size).toBe(1);
   expect(JSON.parse(String(calls[0].init.body)).voice_ref)
     .toBe(JSON.parse(String(calls[1].init.body)).voice_ref);
   expect(readFileSync(secondLease.path)).toEqual(readFileSync(reference));
@@ -96,13 +96,13 @@ test("provider stop drains renders and releases its held reference leases", asyn
     backend: "audiocpp",
     refAudio: reference,
     referenceCacheRoot: referenceCacheRoot(reference),
-  }) as AudioCppProvider & { heldReferences: Map<string, AudioCppReferenceLease> };
+  });
 
   await provider.generateAudio("hold");
-  const lease = provider.heldReferences.values().next().value as AudioCppReferenceLease;
+  const lease = provider["heldReferences"].values().next().value as AudioCppReferenceLease;
   expect(await lease.isCurrent()).toBe(true);
   await provider.stop();
-  expect(provider.heldReferences.size).toBe(0);
+  expect(provider["heldReferences"].size).toBe(0);
   expect(await lease.isCurrent()).toBe(false);
 });
 
@@ -113,16 +113,16 @@ test("provider stop closes admission before its asynchronous drain", async () =>
     backend: "audiocpp",
     refAudio: reference,
     referenceCacheRoot: referenceCacheRoot(reference),
-  }) as AudioCppProvider & { heldReferences: Map<string, AudioCppReferenceLease> };
+  });
 
   await provider.generateAudio("hold");
-  const lease = provider.heldReferences.values().next().value as AudioCppReferenceLease;
+  const lease = provider["heldReferences"].values().next().value as AudioCppReferenceLease;
   const stopping = provider.stop();
   const lateRender = provider.generateAudio("too late");
 
   await expect(lateRender).rejects.toThrow(/provider is stopped/);
   await stopping;
-  expect(provider.heldReferences.size).toBe(0);
+  expect(provider["heldReferences"].size).toBe(0);
   expect(await lease.isCurrent()).toBe(false);
 });
 
@@ -154,17 +154,17 @@ test("a changed configured source invalidates and replaces the held lease", asyn
     backend: "audiocpp",
     refAudio: reference,
     referenceCacheRoot: referenceCacheRoot(reference),
-  }) as AudioCppProvider & { heldReferences: Map<string, AudioCppReferenceLease> };
+  });
 
   await provider.generateAudio("before");
-  const firstLease = provider.heldReferences.values().next().value as AudioCppReferenceLease;
+  const firstLease = provider["heldReferences"].values().next().value as AudioCppReferenceLease;
   const firstPath = JSON.parse(String(calls[0].init.body)).voice_ref as string;
   const replacement = readFileSync(reference);
   replacement.writeInt16LE(12_345, 44);
   writeFileSync(reference, replacement);
 
   await provider.generateAudio("after");
-  const secondLease = provider.heldReferences.values().next().value as AudioCppReferenceLease;
+  const secondLease = provider["heldReferences"].values().next().value as AudioCppReferenceLease;
   const secondPath = JSON.parse(String(calls[1].init.body)).voice_ref as string;
   expect(secondLease).not.toBe(firstLease);
   expect(secondPath).not.toBe(firstPath);
@@ -181,10 +181,10 @@ test("same-size lease tampering with a restored mtime invalidates the held lease
     backend: "audiocpp",
     refAudio: reference,
     referenceCacheRoot: referenceCacheRoot(reference),
-  }) as AudioCppProvider & { heldReferences: Map<string, AudioCppReferenceLease> };
+  });
 
   await provider.generateAudio("initial");
-  const initial = provider.heldReferences.values().next().value as AudioCppReferenceLease;
+  const initial = provider["heldReferences"].values().next().value as AudioCppReferenceLease;
   const fixedTime = new Date("2026-01-02T03:04:05.000Z");
   utimesSync(initial.path, fixedTime, fixedTime);
 
@@ -192,7 +192,7 @@ test("same-size lease tampering with a restored mtime invalidates the held lease
   // the same number of bytes and restoring that mtime must still be visible
   // through ctime/inode metadata rather than accepted as the prior lease.
   await provider.generateAudio("capture fixed metadata");
-  const held = provider.heldReferences.values().next().value as AudioCppReferenceLease;
+  const held = provider["heldReferences"].values().next().value as AudioCppReferenceLease;
   const tampered = Buffer.from(readFileSync(held.path));
   tampered[44] = (tampered[44] ?? 0) ^ 0xff;
   await Bun.sleep(5);
@@ -214,18 +214,18 @@ test("a failed held-lease refresh is evicted and can be repaired in place", asyn
     backend: "audiocpp",
     refAudio: reference,
     referenceCacheRoot: referenceCacheRoot(reference),
-  }) as AudioCppProvider & { heldReferences: Map<string, AudioCppReferenceLease> };
+  });
 
   await provider.generateAudio("before removal");
-  const stale = provider.heldReferences.values().next().value as AudioCppReferenceLease;
+  const stale = provider["heldReferences"].values().next().value as AudioCppReferenceLease;
   rmSync(reference);
   await expect(provider.generateAudio("while missing")).rejects.toThrow(/not locally readable/);
-  expect(provider.heldReferences.size).toBe(0);
+  expect(provider["heldReferences"].size).toBe(0);
   expect(await stale.isCurrent()).toBe(false);
 
   writeFileSync(reference, original);
   await provider.generateAudio("after repair");
-  expect(provider.heldReferences.size).toBe(1);
+  expect(provider["heldReferences"].size).toBe(1);
   expect(calls).toHaveLength(2);
   await provider.stop();
 });
@@ -238,7 +238,7 @@ test("provider-held reference leases use an exact bounded LRU", async () => {
     backend: "audiocpp",
     voiceLibraryRoot: voiceRoot,
     referenceCacheRoot: referenceCacheRoot(template),
-  }) as AudioCppProvider & { heldReferences: Map<string, AudioCppReferenceLease> };
+  });
   let firstLease: AudioCppReferenceLease | undefined;
 
   for (let index = 0; index < 17; index++) {
@@ -255,12 +255,12 @@ test("provider-held reference leases use an exact bounded LRU", async () => {
       created_at: "2026-07-11T00:00:00.000Z",
     }));
     await provider.generateAudio(name, name);
-    firstLease ??= provider.heldReferences.values().next().value as AudioCppReferenceLease;
+    firstLease ??= provider["heldReferences"].values().next().value as AudioCppReferenceLease;
   }
 
-  expect(provider.heldReferences.size).toBe(16);
+  expect(provider["heldReferences"].size).toBe(16);
   expect(await firstLease!.isCurrent()).toBe(false);
-  for (const lease of provider.heldReferences.values()) {
+  for (const lease of provider["heldReferences"].values()) {
     expect(await lease.isCurrent()).toBe(true);
   }
   await provider.stop();
@@ -552,3 +552,30 @@ test("keeps the exact voice_ref leased until audio.cpp finishes the request", as
   // outruns Bun's 5s default on a loaded CI runner. Explicit budget so a true hang
   // still fails rather than hanging.
 }, 30_000);
+
+test("current audio.cpp speed rejection retries once and keeps the selected voice", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  globalThis.fetch = (async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+    return "speed" in body
+      ? Response.json({ error: { message: "speed is not supported by this model", type: "invalid_request_error" } }, { status: 400 })
+      : new Response(new Uint8Array([82]));
+  }) as unknown as typeof fetch;
+  const p = new AudioCppProvider({ backend: "audiocpp", voice: "preset" });
+  await p.generateAudio("one", undefined, { speed: 1.15 });
+  await p.generateAudio("two", undefined, { speed: 1.15 });
+  expect(bodies).toEqual([
+    { model: "pocket-tts", input: "one", voice: "preset", speed: 1.15 },
+    { model: "pocket-tts", input: "one", voice: "preset" },
+    { model: "pocket-tts", input: "two", voice: "preset" },
+  ]);
+});
+
+test("TTS health excludes ASR entries and accepts voice cloning entries", async () => {
+  const p = new AudioCppProvider({ backend: "audiocpp", model: "voice" });
+  captureFetch(JSON.stringify({ data: [{ id: "voice", task: "asr" }] }), 200, "application/json");
+  expect(await p.health()).toBe(false);
+  captureFetch(JSON.stringify({ data: [{ id: "voice", task: "clon", mode: "offline" }] }), 200, "application/json");
+  expect(await p.health()).toBe(true);
+});

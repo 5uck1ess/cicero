@@ -1,3 +1,4 @@
+import { audioCppSelection, audioCppUsable, createAudioCppInspector } from "../audiocpp-models";
 import { existsSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { basename } from "node:path";
@@ -13,7 +14,10 @@ import { SerializedLifecycle } from "../serialized-lifecycle";
 import { audioCppLocalRuntimePaths } from "../tts/audiocpp";
 import { httpBase, isLocalHost } from "../net";
 import { log } from "../../logger";
-import { encodeSilentWav } from "../../platform/wav";
+import {
+  decodeWav, encodeSilentWav, encodeWav, inspectWavMetadata, resampleTo16k,
+  MAX_DECODED_WAV_BYTES, MAX_DECODED_WAV_DURATION_MS,
+} from "../../platform/wav";
 import { writeSecureTempAudio } from "../../platform/secure-temp-audio";
 import { openLivePcm, type LivePcmSession, type LiveStreamConnect } from "./live-client";
 import {
@@ -22,8 +26,22 @@ import {
   providerSignal,
   readBoundedJson,
   requestTimeout,
-  responseIsOk,
 } from "../http-transfer";
+
+/** Streaming Nemotron also requires 16 kHz mono on its batch fallback route. */
+async function nemotronWav(file: Blob, signal: AbortSignal): Promise<Blob> {
+  if (file.size > MAX_DECODED_WAV_BYTES) throw new Error("Nemotron WAV exceeds the input limit");
+  const bytes = await file.slice(0, MAX_DECODED_WAV_BYTES + 1).arrayBuffer();
+  signal.throwIfAborted();
+  if (bytes.byteLength > MAX_DECODED_WAV_BYTES) throw new Error("Nemotron WAV exceeds the input limit");
+  const meta = inspectWavMetadata(bytes, { maxDurationMs: MAX_DECODED_WAV_DURATION_MS });
+  if (meta.sampleRate === 16000 && meta.channels === 1 && meta.bitsPerSample === 16) {
+    return new Blob([bytes], { type: "audio/wav" });
+  }
+  const { samples, sampleRate } = decodeWav(bytes);
+  const wav = encodeWav(resampleTo16k(samples, sampleRate));
+  return new Blob([wav as Uint8Array<ArrayBuffer>], { type: "audio/wav" });
+}
 
 /**
  * audio.cpp (ggml) ASR — STT on the SAME native CUDA runtime that already
@@ -88,7 +106,7 @@ export class AudioCppSTTProvider implements STTProvider {
     this.streaming = config.streaming === true;
     this.host = config.host;
     this.port = config.port ?? STT_DEFAULT_PORTS.audiocpp!; // beside the audio.cpp TTS seat
-    this.model = config.model ?? (config.streaming ? "nemotron" : "qwen3-asr");
+    this.model = audioCppSelection("stt", config).model;
     this.timeoutMs = requestTimeout(config.timeout_ms, PROVIDER_TIMEOUT_MS.stt);
     this.language = config.language;
     this.prompt = sttVocabularyPrompt(config.vocabulary);
@@ -141,10 +159,13 @@ export class AudioCppSTTProvider implements STTProvider {
   async transcribeResult(audioFile: string, signal?: AbortSignal): Promise<STTTranscriptionResult> {
     if (signal?.aborted) throw new DOMException("audio.cpp STT request aborted", "AbortError");
     try {
+      const deadline = providerSignal(this.timeoutMs, signal);
       const file = Bun.file(audioFile);
+      const upload = this.model === "nemotron" && /\.wav$/i.test(audioFile)
+        ? await nemotronWav(file, deadline) : file;
       const formData = new FormData();
       // Keep the real extension — the server may pick a decoder by filename.
-      formData.append("file", file, basename(audioFile) || "audio.wav");
+      formData.append("file", upload, basename(audioFile) || "audio.wav");
       formData.append("model", this.model);
       formData.append("response_format", "json");
       if (this.language) formData.append("language", this.language);
@@ -153,7 +174,7 @@ export class AudioCppSTTProvider implements STTProvider {
       const res = await fetch(`${httpBase(this.host, this.port)}/v1/audio/transcriptions`, {
         method: "POST",
         body: formData,
-        signal: providerSignal(this.timeoutMs, signal),
+        signal: deadline,
       });
       if (!res.ok) {
         await discardResponseBody(res);
@@ -162,7 +183,10 @@ export class AudioCppSTTProvider implements STTProvider {
 
       const data = await readBoundedJson<{ text?: string }>(res);
       if (signal?.aborted) throw new DOMException("audio.cpp STT request aborted", "AbortError");
-      const text = (data.text ?? "").trim();
+      if (typeof data?.text !== "string") {
+        return { kind: "failure", reason: "audiocpp STT returned an invalid transcript" };
+      }
+      const text = data.text.trim();
       if (!text || text.length < 2) return { kind: "empty" };
       return { kind: "transcript", text };
     } catch (err: unknown) {
@@ -173,15 +197,9 @@ export class AudioCppSTTProvider implements STTProvider {
   }
 
   async health(): Promise<boolean> {
-    try {
-      const res = await fetch(`${httpBase(this.host, this.port)}/v1/models`, {
-        signal: providerSignal(PROVIDER_TIMEOUT_MS.health),
-      });
-      return await responseIsOk(res);
-    } catch (err: unknown) {
-      log("info", `audiocpp STT health check failed: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
-    }
+    const inspect = createAudioCppInspector(PROVIDER_TIMEOUT_MS.health);
+    return audioCppUsable(await inspect(httpBase(this.host, this.port),
+      audioCppSelection("stt", { model: this.model, streaming: this.streaming })));
   }
 
   /** Exercise the selected model; the shared server can be healthy without that model. */

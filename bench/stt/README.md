@@ -21,6 +21,11 @@ add no terms; a row with no expected terms shows `n/a`. The manifest is read
 locally and is never sent to a provider. Keep private identifiers and real
 voice clips out of the repository.
 
+A completed empty transcript counts as all words deleted on a speech clip
+and as a correct result on an empty reference. Missing terminal events,
+malformed streaming results and provider failures count as errors. Each clip
+must finish every run to score. The first run determines accuracy.
+
 ## 1. Add clips
 
 Drop test audio in `bench/stt/clips/` as **`name.wav` + `name.txt`** (the `.txt` is the ground-truth transcript). Clips are git-ignored — they're your data.
@@ -56,3 +61,54 @@ Whether partials arrive during capture is a property of the **model**, not the e
 **Cost warning:** a real-time `stream` run takes at least the total clip duration per run. 75 s of clips × 3 runs ≈ 4 minutes per candidate before the model does any work. Set `"pace": "fast"` to check a model responds at all — but the resulting timings are not streaming latencies and shouldn't be quoted as any.
 
 Results print to the console and write to `bench/stt/last-results.md`, plus a run-stamped copy under `bench/stt/results/` (both git-ignored). `last-results.md` is **overwritten every run** — keep notes and merged comparisons somewhere else.
+
+## Optional enrolled VoxLock comparison
+
+This is a local replay experiment. It does not change the daemon or enable
+recording. The benchmark sends **both the original and filtered clips** to
+each configured candidate. Use isolated local candidates for private audio.
+The worker reads the enrollment locally and never uses automatic enrollment.
+
+Use Python 3.11 and a local copy of the VoxLock 1.1.0 int8 weights. The
+following provisioning step downloads the package and its models. The
+replay itself requires both ONNX files locally and never downloads weights.
+
+```bash
+uv venv .venv-voxlock --python 3.11
+uv pip install --python .venv-voxlock 'voxlock==1.1.0'
+.venv-voxlock/bin/python -c 'import voxlock; print(voxlock.download("int8"))'
+```
+
+On Windows use `.venv-voxlock/Scripts/python.exe`. Supply the printed
+directory containing `enroll.onnx` and `chunk_int8.onnx` below.
+Use `--voxlock-venv` to select a different virtual environment.
+
+```bash
+bun run bench:stt --clips /private/test-clips --runs 1 \
+  --candidates /private/local-candidates.json \
+  --voxlock-enroll /private/held-out.wav \
+  --voxlock-model-dir /path/to/onnx
+```
+
+- Use 16 kHz mono PCM16 WAVs. Supply a separate authorized 3–5 second
+  enrollment from another recording session. The model uses the first
+  three seconds, so start with speech. Keep this file outside the clips
+  directory. The worker rejects an exact copy of the enrollment in a clip,
+  but cannot identify overlapping speech underneath noise or a mixture.
+- Use 1–100 clips of 40 ms to 60 seconds each, at most ten minutes total.
+  Include clean speech, competing voices, short corrections and background
+  speech alone. Write only the intended speaker's words in the matching
+  `.txt` files. Leave the reference empty for background-only clips.
+- One CPU worker opens a fresh enrolled stream for each clip and feeds
+  40 ms chunks at real-time pace. It flushes the tail once. The benchmark
+  removes temporary filtered WAVs after scoring or error. Any missing or
+  failed result invalidates the comparison.
+- The comparison reports word-weighted target WER, deleted target words and
+  background-only clips with any recognized words. The usual candidate table
+  still averages per-clip WER, including background clips. Use `--terms` to
+  check important identifiers separately.
+- Push p95 measures filter calls. Worst end lag measures elapsed time past
+  the last scheduled sample including flush. Processing RTF includes stream
+  creation and inference and excludes pacing sleeps and model loading.
+  Recognition runs afterward. These numbers do not measure simultaneous
+  STT and TTS load, false interruptions or time to audible reply.

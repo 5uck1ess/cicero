@@ -79,7 +79,7 @@ Each row is off by default and activates only when you set the named key.
 
 | You configure | What is sent | Where |
 |---|---|---|
-| `stt.host` / `tts.host` / `turn.host` / `ser.host` | Raw audio (STT/turn/SER), reply text (TTS) | The host you name, **plain HTTP** |
+| `stt.host` / `tts.host` / `turn.host` / `tone.host` | Microphone audio (STT, turn detection and tone analysis), reply text (TTS) | The host you name, **plain HTTP** |
 | `llm.host` (llama.cpp / Ollama / MLX on another box) | Full prompt and completion text | The host you name, **plain HTTP** |
 | `llm.backend` cloud preset (`openai`, `openrouter`, `groq`, `together`, `deepseek`, and others) | Full prompt text + your API key | That vendor's API |
 | `brain.backend: openai-compatible` + `brain.base_url` | The full conversation | The endpoint you name |

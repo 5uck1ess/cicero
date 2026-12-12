@@ -1,3 +1,4 @@
+import { audioCppSelection, audioCppUsable, createAudioCppInspector, type AudioCppCheck } from "../backends/audiocpp-models";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { connect, isIP } from "node:net";
@@ -245,23 +246,34 @@ export async function detectSpeech(kind: "stt" | "tts", ctx: StepContext, deps: 
   const root = deps.checkout ?? join(import.meta.dir, "..", "..");
   const exists = deps.exists ?? existsSync;
   const portByBackend: Record<string, number> = { "faster-whisper": 8083, "mlx-whisper": 8083, audiocpp: AUDIOCPP_PORT, kokoro: 8082, "pocket-tts": 8082, "mlx-audio": 8082 };
-  const status: Record<string, { installed: boolean; running: boolean; modelPresent?: boolean; modelLoaded?: boolean | null }> = {};
+  const status: Record<string, {
+    installed: boolean; running: boolean; modelPresent?: boolean; modelLoaded?: boolean | null;
+    modelState?: AudioCppCheck["state"]; modelMode?: AudioCppCheck["mode"];
+  }> = {};
   await Promise.all(options.filter((id) => id in portByBackend).map(async (id) => {
     const running = await (deps.probePort ?? defaultPortProbe)("127.0.0.1", portByBackend[id]!).catch(() => false);
     if (id === "audiocpp") {
       const modelPresent = exists(audioCppModelPath(root, kind));
-      const listed = running ? await fetchLimited(deps.fetcher ?? fetch, `http://127.0.0.1:${AUDIOCPP_PORT}/v1/models`, true, undefined, 700) : null;
-      status[id] = { installed: exists(audioCppLocalRuntimePaths(root).binary), running,
-        modelPresent, modelLoaded: listed?.running ? listed.models.includes(AUDIOCPP_MODELS[kind].id) : null };
+      const inspect = createAudioCppInspector(700, false, deps.fetcher);
+      const check = running ? await inspect(`http://127.0.0.1:${AUDIOCPP_PORT}`,
+        audioCppSelection(kind, { model: AUDIOCPP_MODELS[kind].id })) : null;
+      status[id] = {
+        installed: exists(audioCppLocalRuntimePaths(root).binary), running, modelPresent,
+        modelLoaded: check?.state === "loaded" ? true : check?.state === "cold" ? false : null,
+        ...(check ? { modelState: check.state, modelMode: check.mode } : {}),
+      };
     } else {
       status[id] = { installed: id in VENV ? Boolean(findVenvPython(join(root, VENV[id]!), { platform: ctx.system.platform, exists })) : false, running };
     }
   }));
   status.wyoming = { installed: false, running: await (deps.probePort ?? defaultPortProbe)("127.0.0.1", kind === "stt" ? 10300 : 10200).catch(() => false) };
   const audio = status.audiocpp;
-  const ready = ctx.draft.deployment === "local-cuda" && audio?.installed && audio.modelPresent && (!audio.running || audio.modelLoaded === true);
+  const ready = ctx.draft.deployment === "local-cuda" && audio?.installed && audio.modelPresent
+    && (!audio.running || (audio.modelState && audioCppUsable(audio.modelState)));
   const recommended = ready ? "audiocpp" : kind === "stt" ? mlx(ctx) ? "mlx-whisper" : "faster-whisper" : mlx(ctx) ? "mlx-audio" : "kokoro";
-  return { options, recommended, status, reason: ctx.draft.deployment + " tier", disabled: {}, cloudSpeech: cloudSpeechOptions(kind, deps.env ?? process.env) };
+  const prior = ctx.choices?.get("stt") as SpeechChoice | undefined;
+  const liveCaptions = kind === "stt" && prior?.id === "audiocpp" && !prior.cloud && prior.streaming === true;
+  return { options, recommended, status, liveCaptions, reason: ctx.draft.deployment + " tier", disabled: {}, cloudSpeech: cloudSpeechOptions(kind, deps.env ?? process.env) };
 }
 export type SpeechChoice =
   | { id: string; host?: string; port?: number; streaming?: boolean; cloud?: false }

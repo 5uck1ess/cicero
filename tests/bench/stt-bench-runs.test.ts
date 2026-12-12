@@ -1,12 +1,13 @@
 import { expect, test } from "bun:test";
 import { rmSync } from "node:fs";
-import { benchStreamCandidate } from "../../bench/stt-bench";
+import { benchCandidate, benchStreamCandidate } from "../../bench/stt-bench";
 import type { Clip, StreamCandidate } from "../../bench/stt/types";
 import { writeWavFixture } from "../helpers/wav";
 
+type TestSocket = Bun.Socket<{ request: string; done: boolean }>;
 const encoder = new TextEncoder();
 
-function writeChunk(socket: Bun.Socket, text: string): void {
+function writeChunk(socket: TestSocket, text: string): void {
   const bytes = encoder.encode(text);
   socket.write(`${bytes.byteLength.toString(16)}\r\n`);
   socket.write(bytes);
@@ -18,7 +19,7 @@ function writeChunk(socket: Bun.Socket, text: string): void {
  * driven through a run that succeeds and a run that does not.
  */
 function listenPerConnection(
-  responders: Array<(socket: Bun.Socket) => void>,
+  responders: Array<(socket: TestSocket) => void>,
   respondAfterHeaders = false,
 ): Bun.TCPSocketListener<{ request: string; done: boolean }> {
   // Indexed by HTTP requests, not connections: benchStreamCandidate opens and
@@ -52,7 +53,7 @@ function listenPerConnection(
   });
 }
 
-function goodResponse(socket: Bun.Socket): void {
+function goodResponse(socket: TestSocket): void {
   socket.write(
     "HTTP/1.1 200 OK\r\n" +
     "Content-Type: text/event-stream\r\n" +
@@ -63,7 +64,7 @@ function goodResponse(socket: Bun.Socket): void {
   socket.end();
 }
 
-function truncatedResponse(socket: Bun.Socket): void {
+function truncatedResponse(socket: TestSocket): void {
   socket.write(
     "HTTP/1.1 200 OK\r\n" +
     "Content-Type: text/event-stream\r\n" +
@@ -72,7 +73,7 @@ function truncatedResponse(socket: Bun.Socket): void {
   socket.terminate();
 }
 
-function deltaOnlyResponse(socket: Bun.Socket): void {
+function deltaOnlyResponse(socket: TestSocket): void {
   socket.write(
     "HTTP/1.1 200 OK\r\n" +
     "Content-Type: text/event-stream\r\n" +
@@ -83,7 +84,7 @@ function deltaOnlyResponse(socket: Bun.Socket): void {
   socket.end();
 }
 
-function errorResponse(message: string): (socket: Bun.Socket) => void {
+function errorResponse(message: string): (socket: TestSocket) => void {
   return (socket) => {
     socket.write(
       "HTTP/1.1 200 OK\r\n" +
@@ -96,7 +97,7 @@ function errorResponse(message: string): (socket: Bun.Socket) => void {
   };
 }
 
-function deltaResponse(socket: Bun.Socket): void {
+function deltaResponse(socket: TestSocket): void {
   // Sending partials while the paced request is still uploading makes the
   // during-audio counter non-zero, so the rejection regression covers both
   // candidate-wide delta totals rather than only the total event count.
@@ -114,7 +115,7 @@ function deltaResponse(socket: Bun.Socket): void {
   }, 10);
 }
 
-function finalOnlyResponse(socket: Bun.Socket): void {
+function finalOnlyResponse(socket: TestSocket): void {
   // Answers on the same schedule as deltaResponse but sends no partials, and
   // leaves the socket to the harness so the client can finish uploading. A
   // responder that hangs up as soon as it has answered fails the run instead
@@ -336,3 +337,61 @@ test("an unreachable streaming candidate is still identified as streaming", asyn
   expect(row.available).toBe(false);
   expect(row.kind).toBe("stream");
 }, 15_000);
+
+function terminalResponse(text?: string) {
+  return (socket: TestSocket) => {
+    socket.write("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
+    writeChunk(socket, `data: ${JSON.stringify({ type: "transcript.text.done", text })}\n\n`);
+    socket.write("0\r\n\r\n");
+    socket.end();
+  };
+}
+
+test("live scoring counts silence against the reference and rejects missing terminal text", async () => {
+  const wav = writeWavFixture(0.08, 8_000);
+  const server = listenPerConnection([terminalResponse(""), terminalResponse(" "), terminalResponse()]);
+  const clip = { name: "target", path: wav.path, reference: "run tests", durationSec: 0.08 };
+  try {
+    const row = await benchStreamCandidate(candidate(server.port), [
+      { ...clip, expectedTerms: ["tests"] }, { ...clip, name: "background", reference: "" }, clip,
+    ], 1);
+    expect(row).toMatchObject({ clips: 2, errors: 1, meanWerPct: 50, termHits: 0, termTotal: 1,
+      isolation: { referenceWords: 2, deletions: 2, targetErrors: 2, backgroundClips: 1, backgroundLeaks: 0 },
+    });
+  } finally {
+    server.stop(true);
+    rmSync(wav.dir, { recursive: true, force: true });
+  }
+});
+
+test("batch scoring distinguishes successful empty responses from provider failures", async () => {
+  let requests = 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(request) {
+      if (request.method === "GET") return Response.json({ ok: true });
+      await request.arrayBuffer();
+      return ++requests === 3 ? new Response(null, { status: 503 }) : Response.json({ text: "" });
+    },
+  });
+  const wav = writeWavFixture(0.08, 8_000);
+  const clip = { name: "target", path: wav.path, reference: "run tests", durationSec: 0.08 };
+  try {
+    const row = await benchCandidate({ kind: "provider", name: "test", backend: "faster-whisper", port: server.port! }, [
+      { ...clip, expectedTerms: ["tests"] }, { ...clip, name: "background", reference: "" }, clip,
+    ], 1);
+    expect(row).toMatchObject({ clips: 2, errors: 1, meanWerPct: 50, termHits: 0, termTotal: 1,
+      isolation: { referenceWords: 2, deletions: 2, targetErrors: 2, backgroundClips: 1, backgroundLeaks: 0 },
+    });
+  } finally {
+    server.stop(true);
+    rmSync(wav.dir, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform === "win32")("command candidates pass the entire clip path as literal data", async () => {
+  const path = "two words/$SHELL.wav";
+  const row = await benchCandidate({ name: "echo", kind: "command", command: "printf '%s' {audio}" },
+    [{ name: "example", path, reference: path, durationSec: 1 }], 1);
+  expect(row).toMatchObject({ errors: 0, meanWerPct: 0 });
+});

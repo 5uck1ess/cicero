@@ -64,12 +64,12 @@ const FMT = 0x20746d66; // "fmt "
 const DATA = 0x61746164; // "data"
 
 /**
- * Encode mono 16-bit PCM samples as a canonical RIFF/WAVE buffer. Used by the
+ * Encode mono Int16 or normalized float samples as a canonical RIFF/WAVE buffer. Used by the
  * VAD recorder to turn a streamed, gate-trimmed utterance into the WAV file STT
  * expects. Samples are written little-endian via DataView so the output is
  * byte-for-byte correct regardless of host endianness.
  */
-export function encodeWav(samples: Int16Array, sampleRate = 16000): Uint8Array {
+export function encodeWav(samples: Int16Array | Float32Array, sampleRate = 16000): Uint8Array {
   const dataSize = samples.length * 2;
   const buf = new ArrayBuffer(44 + dataSize);
   const view = new DataView(buf);
@@ -89,7 +89,11 @@ export function encodeWav(samples: Int16Array, sampleRate = 16000): Uint8Array {
   view.setUint16(34, 16, true); // bits per sample
   writeStr(36, "data");
   view.setUint32(40, dataSize, true);
-  for (let i = 0; i < samples.length; i++) view.setInt16(44 + i * 2, samples[i] ?? 0, true);
+  if (samples instanceof Float32Array) {
+    writeFloatPcm16(view, samples, 44);
+  } else {
+    for (let i = 0; i < samples.length; i++) view.setInt16(44 + i * 2, samples[i] ?? 0, true);
+  }
   return new Uint8Array(buf);
 }
 
@@ -101,6 +105,43 @@ export function encodeWav(samples: Int16Array, sampleRate = 16000): Uint8Array {
 export function encodeSilentWav(ms = 200, sampleRate = 16000): Uint8Array {
   const numSamples = Math.floor((sampleRate * ms) / 1000);
   return encodeWav(new Int16Array(numSamples), sampleRate);
+}
+
+/** Linear-interpolation resample of mono float PCM to 16 kHz. */
+export function resampleTo16k(samples: Float32Array, srcRate: number): Float32Array {
+  if (!Number.isInteger(srcRate) || srcRate < MIN_WAV_SAMPLE_RATE || srcRate > MAX_WAV_SAMPLE_RATE) {
+    throw new Error(`unsupported source sample rate: ${srcRate}`);
+  }
+  const durationMs = (samples.length / srcRate) * 1_000;
+  if (!Number.isFinite(durationMs) || durationMs > MAX_DECODED_WAV_DURATION_MS) {
+    throw new Error(`source audio exceeds the ${MAX_DECODED_WAV_DURATION_MS}ms resample limit`);
+  }
+  if (srcRate === 16000 || samples.length === 0) return samples;
+  const ratio = 16000 / srcRate;
+  const outLen = Math.max(1, Math.round(samples.length * ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i / ratio;
+    const i0 = Math.floor(pos);
+    const i1 = Math.min(i0 + 1, samples.length - 1);
+    const frac = pos - i0;
+    out[i] = samples[i0] * (1 - frac) + samples[i1] * frac;
+  }
+  return out;
+}
+
+/** Mono float [-1,1] → signed 16-bit little-endian bytes. */
+export function floatToS16LE(samples: Float32Array): Uint8Array {
+  const out = new Uint8Array(samples.length * 2);
+  writeFloatPcm16(new DataView(out.buffer), samples, 0);
+  return out;
+}
+
+function writeFloatPcm16(dv: DataView, samples: Float32Array, offset: number): void {
+  for (let i = 0; i < samples.length; i++) {
+    const v = Math.max(-1, Math.min(1, samples[i]));
+    dv.setInt16(offset + i * 2, Math.round(v * 32767), true);
+  }
 }
 
 /** Decode a WAV file at `path` to mono Float32 samples. Throws on malformed input. */

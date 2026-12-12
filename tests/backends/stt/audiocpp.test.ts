@@ -1,3 +1,6 @@
+import { rmSync } from "node:fs";
+import { writeWavFixture } from "../../helpers/wav";
+import { inspectWavMetadata } from "../../../src/platform/wav";
 import { test, expect, afterEach, beforeAll } from "bun:test";
 import { AudioCppSTTProvider } from "../../../src/backends/stt/audiocpp";
 import { tmpdir } from "os";
@@ -78,4 +81,47 @@ test("warmup rejects when the configured model cannot transcribe", async () => {
   const p = new AudioCppSTTProvider({ backend: "audiocpp", model: "does-not-exist" });
 
   await expect(p.warmup?.()).rejects.toThrow("audiocpp STT returned 400");
+});
+
+test("health checks the selected ASR model and live mode on a shared server", async () => {
+  const live = new AudioCppSTTProvider({ backend: "audiocpp", streaming: true });
+  const batch = new AudioCppSTTProvider({ backend: "audiocpp", model: "nemotron" });
+  captureFetch({ data: [{ id: "pocket-tts", task: "tts" }] });
+  expect(await live.health()).toBe(false);
+  captureFetch({ data: [{ id: "nemotron", task: "tts", mode: "streaming" }] });
+  expect(await live.health()).toBe(false);
+  captureFetch({ data: [{ id: "nemotron", task: "asr", mode: "offline" }] });
+  expect(await live.health()).toBe(false);
+  expect(await batch.health()).toBe(true);
+  // Lazy models are available for the first request, even before warmup.
+  captureFetch({ data: [{ id: "nemotron", task: "asr", mode: "streaming", loaded: false }] });
+  expect(await live.health()).toBe(true);
+  captureFetch({ data: "bad" });
+  expect(await live.health()).toBe(false);
+});
+
+test("malformed successful responses fail warmup instead of looking like silence", async () => {
+  const p = new AudioCppSTTProvider({ backend: "audiocpp" });
+  captureFetch({ error: "synthetic-private-response" });
+  await expect(p.warmup()).rejects.toThrow("invalid transcript");
+  captureFetch({ text: "" });
+  expect(await p.transcribeResult(wavPath)).toEqual({ kind: "empty" });
+});
+
+test("Nemotron receives 16 kHz mono even for Pocket TTS WAVs, other models retain the source rate", async () => {
+  const wav = writeWavFixture(0.25, 24000);
+  try {
+    const calls = captureFetch({ text: "synthetic speech" });
+    for (const model of ["nemotron", "other"]) {
+      const p = new AudioCppSTTProvider({ backend: "audiocpp", model, streaming: true });
+      expect(await p.transcribe(wav.path)).toBe("synthetic speech");
+      const file = (calls.at(-1)!.init.body as FormData).get("file") as File;
+      const metadata = inspectWavMetadata(await file.arrayBuffer());
+      expect(metadata.sampleRate).toBe(model === "nemotron" ? 16000 : 24000);
+      expect(metadata.channels).toBe(1);
+      expect(metadata.durationMs).toBe(250);
+    }
+  } finally {
+    rmSync(wav.dir, { recursive: true, force: true });
+  }
 });

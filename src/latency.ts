@@ -15,7 +15,7 @@ export interface LatencyRecord {
   speechEndToReplyMs?: number; speechEndToFillerMs?: number;
   intentMs?: number;
   sttMs?: number; brainFirstTokenMs?: number; ttsFirstAudioMs?: number;
-  sttFirstPartialMs?: number; sttSource?: "streaming" | "batch_fallback";
+  sttFirstPartialMs?: number; sttSource?: "streaming" | "batch_fallback" | "barge_batch";
   sttLiveFailure?: LiveSttFailure;
   cancellationSettlementMs?: number; interrupted: boolean; parked: boolean;
   bargeInCount?: number;
@@ -25,7 +25,8 @@ const validMs = (n: number | undefined): number | undefined => n !== undefined &
 
 export class LatencyTurn {
   private sttFirstPartialMs: number | undefined;
-  private sttSource: "streaming" | "batch_fallback" | undefined;
+  private sttSource: LatencyRecord["sttSource"];
+  private bargeSttMs?: number;
   private sttLiveFailure: LiveSttFailure | undefined;
   private marks = new Map<string, number>();
   private clientMarks = new Map<"speech_end" | "first_audio_played" | "first_filler_played", number>();
@@ -44,6 +45,12 @@ export class LatencyTurn {
       const ms = validMs(offsetMs);
       if (ms !== undefined) this.marks.set(name, ms);
     }
+  }
+  /** The interruption was recognized before the reply handler started.
+   * Its later STT mark measures retrieving a cached result. */
+  setBargeStt(elapsedMs: number): void {
+    this.sttSource = "barge_batch";
+    this.bargeSttMs = validMs(elapsedMs);
   }
   setStreamingStt(source: "streaming" | "batch_fallback", firstPartialMs?: number): void {
     this.sttSource = source;
@@ -68,7 +75,7 @@ export class LatencyTurn {
   settle(): void { this.settledAt ??= this.clock(); }
   finish(): LatencyRecord {
     this.settle();
-    const stt = this.marks.get("stt");
+    const stt = this.bargeSttMs ?? this.marks.get("stt");
     const brainStart = this.marks.get("brain_start");
     const token = this.marks.get("brain_first_token");
     const sentence = this.marks.get("first_sentence");

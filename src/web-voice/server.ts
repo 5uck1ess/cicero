@@ -47,6 +47,7 @@ import {
   encodeReplyAudioFrame,
   decodeAudioAck,
   decodeClientMetric,
+  type ClientMetric,
   inspectTurnAudio,
   isProtocolId,
   isStreamPcmFrame,
@@ -79,6 +80,15 @@ interface LiveCapture {
 const MAX_PENDING_PCM_FRAMES = 16_384;
 const MAX_WAITING_LIVE_FINALS = 4;
 
+/** A validated WAV can wait for an STT seat or an interruption verdict before
+ * it owns the foreground. Only its own speech-end marker may arrive early. */
+interface WaitingUpload {
+  order: number;
+  cancelled: boolean;
+  speechEnd?: ClientMetric;
+  bargeSttMs?: number;
+}
+
 interface TurnState {
   turnId: string;
   lease: TurnLease;
@@ -105,7 +115,6 @@ interface PendingTurn {
   latency?: LatencyRecordOwner;
   setSink: (sink: WebReplySink) => void;
   streamFinal?: Promise<string>;
-  streamFirstPartialMs?: number;
   streamSession?: LivePcmSession;
 }
 
@@ -134,6 +143,8 @@ interface WsData {
   lastCompleted: TurnState | null;
   /** Unfinalized v2 records survive replacement turns and post-done playback. */
   latencyTurns: Map<string, LatencyRecordOwner>;
+  waitingUploads: Map<string, WaitingUpload>;
+  lastAdmittedOrder: number;
   /** Recently accepted final turn ids, bounded to reject replay/duplicates. */
   recentTurnIds: string[];
   /** Latest v2 probe; invalidated when its final WAV arrives or a newer probe wins. */
@@ -175,7 +186,7 @@ export interface WebVoiceServerOptions {
   /** Stream a TYPED message's reply (same pipeline, no STT). Optional. */
   onTextTurn?: (text: string, sink: WebReplySink, opts?: { record?: boolean; signal?: AbortSignal; trackBackground?: (task: Promise<void>) => boolean; timingMark?: (name: string, offsetMs: number) => void }) => Promise<void>;
   /** Optional private latency record store; omitted in standalone/test servers. */
-  latencyStore?: LatencyStore;
+  latencyStore?: Pick<LatencyStore, "read" | "appendLazy">;
   /**
    * Render notification text to speech (proactive voice-back). When set, POST
    * /api/notify {text} renders the clip and pushes {type:"notify", text,
@@ -1117,16 +1128,29 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
     return task;
   };
 
+  const rememberTurn = (data: WsData, id: string): void => {
+    if (!data.recentTurnIds.includes(id)) {
+      data.recentTurnIds.push(id);
+      if (data.recentTurnIds.length > 128) data.recentTurnIds.shift();
+    }
+    if (data.latestProbeTurnId === id) data.latestProbeTurnId = null;
+  };
+  const retireCapture = (data: WsData, capture: LiveCapture): void => {
+    // A delayed final WAV must not re-enter as a fresh batch-only request.
+    rememberTurn(data, capture.turnId);
+    capture.abort.abort();
+    capture.session?.abort();
+    capture.pendingPcm = [];
+    if (data.liveCapture === capture) data.liveCapture = null;
+  };
+
   const barges = new Map<import("bun").ServerWebSocket<WsData>, {
     id: string; abort: AbortController; timer: ReturnType<typeof setTimeout>; consumed: boolean;
   }>();
   const cancelBarge = (ws: import("bun").ServerWebSocket<WsData>, retainUpload = false): void => {
     const candidate = barges.get(ws);
     if (!candidate) return;
-    if (retainUpload && ws.data.protocol === 2 && !ws.data.recentTurnIds.includes(candidate.id)) {
-      ws.data.recentTurnIds.push(candidate.id);
-      if (ws.data.recentTurnIds.length > 128) ws.data.recentTurnIds.shift();
-    }
+    if (retainUpload && ws.data.protocol === 2) rememberTurn(ws.data, candidate.id);
     if (!retainUpload || candidate.consumed) barges.delete(ws);
     clearTimeout(candidate.timer);
     candidate.abort.abort();
@@ -1135,20 +1159,21 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
   // The latest input wins (spoken WAV or typed text): stash it as pending and
   // signal any in-flight turn to abort (barge-in). A single drain loop
   // processes pending turns so a mid-turn input is never dropped.
-  const queueTurn = async (ws: import("bun").ServerWebSocket<WsData>, input: ArrayBuffer | string, turnId: string, streamFinal?: Promise<string>, streamFirstPartialMs?: number, streamSession?: LivePcmSession, inputOrder = ++nextCaptureOrder): Promise<void> => {
+  const queueTurn = async (
+    ws: import("bun").ServerWebSocket<WsData>, input: ArrayBuffer | string, turnId: string,
+    upload?: WaitingUpload, streamFinal?: Promise<string>, capture?: LiveCapture | null,
+  ): Promise<void> => {
+    const inputOrder = upload?.order ?? ++nextCaptureOrder;
+    const streamSession = capture?.session ?? undefined;
+    // An older upload may have resumed after a newer request was admitted.
+    // Never let it cancel that request or claim its foreground lease.
+    if (upload?.cancelled || inputOrder <= ws.data.lastAdmittedOrder || ws.data.departed) return;
     if (!accepting) {
       streamSession?.abort();
       protocolError(ws, "server shutting down", turnId);
       return;
     }
-    if (ws.data.liveCapture && ws.data.liveCapture.turnId !== turnId
-        && !ws.data.liveCapture.finalizing && ws.data.liveCapture.order < inputOrder) {
-      ws.data.liveCapture.abort.abort();
-      ws.data.liveCapture.session?.abort();
-      ws.data.liveCapture.pendingPcm = [];
-      ws.data.liveCapture = null;
-    }
-    if (ws.data.recentTurnIds.includes(turnId) || ws.data.pending?.turnId === turnId || ws.data.current?.turnId === turnId) {
+    if ((!upload && ws.data.waitingUploads.has(turnId)) || ws.data.recentTurnIds.includes(turnId) || ws.data.pending?.turnId === turnId || ws.data.current?.turnId === turnId) {
       streamSession?.abort();
       protocolError(ws, "duplicate or replayed turn id", turnId);
       return;
@@ -1161,11 +1186,6 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
       protocolError(ws, unavailableMessage(), turnId);
       return;
     }
-    ws.data.recentTurnIds.push(turnId);
-    ws.data.lastCompleted = null;
-    if (ws.data.recentTurnIds.length > 128) ws.data.recentTurnIds.shift();
-    if (ws.data.latestProbeTurnId === turnId) ws.data.latestProbeTurnId = null;
-
     // Admit at ingress so a newer turn on this socket supersedes its previous
     // handler, even while that handler winds down.
     let outputSink: WebReplySink | null = null;
@@ -1193,6 +1213,13 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
       if (!ws.data.busy) releaseJob();
       throw error;
     }
+    ws.data.lastAdmittedOrder = inputOrder;
+    ws.data.lastCompleted = null;
+    rememberTurn(ws.data, turnId);
+    if (ws.data.liveCapture && ws.data.liveCapture.turnId !== turnId
+        && !ws.data.liveCapture.finalizing && ws.data.liveCapture.order < inputOrder) {
+      retireCapture(ws.data, ws.data.liveCapture);
+    }
     // Only an admitted replacement invalidates this session's candidate.
     // Other sockets have independent foreground ownership.
     const candidate = barges.get(ws);
@@ -1211,8 +1238,10 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
         new LatencyTurn(ws.data.sessionId, turnId, typeof input === "string" ? "web_text" : "web_voice", Date.now(), () => performance.now(), typeof input === "string" ? input.length : input.byteLength),
         persistLatency)
       : undefined;
-    if (streamFinal && latency) latency.turn.setStreamingStt("streaming", streamFirstPartialMs);
-    ws.data.pending = { input, turnId, lease, latency, streamFinal, streamFirstPartialMs, streamSession, setSink: (sink) => { outputSink = sink; } };
+    if (upload?.speechEnd) latency?.client(upload.speechEnd);
+    if (upload?.bargeSttMs !== undefined) latency?.turn.setBargeStt(upload.bargeSttMs);
+    else if (streamFinal) latency?.turn.setStreamingStt("streaming", capture?.firstPartialMs);
+    ws.data.pending = { input, turnId, lease, latency, streamFinal, streamSession, setSink: (sink) => { outputSink = sink; } };
     if (ws.data.busy) return; // the running drain loop will pick it up
     ws.data.busy = true;
     try {
@@ -1424,6 +1453,8 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
                 current: null,
                 lastCompleted: null,
                 latencyTurns: new Map(),
+                waitingUploads: new Map(),
+                lastAdmittedOrder: 0,
                 recentTurnIds: [],
                 latestProbeTurnId: null,
                 record,
@@ -1884,6 +1915,7 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
         },
         async message(ws, message) {
           activeSocketCallbacks += 1;
+          let waitingId: string | undefined;
           try {
           if (!accepting) {
             protocolError(ws, "server shutting down");
@@ -1926,7 +1958,9 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
             if (msg.type === "client_metric" && ws.data.protocol === 2) {
               const metric = decodeClientMetric(msg, ws.data.protocol);
               if (!metric || metric.sessionId !== ws.data.sessionId) return;
-              ws.data.latencyTurns.get(metric.turnId)?.client(metric);
+              const waiting = ws.data.waitingUploads.get(metric.turnId);
+              if (waiting && metric.event === "speech_end") waiting.speechEnd ??= metric;
+              else ws.data.latencyTurns.get(metric.turnId)?.client(metric);
               return;
             }
             if (msg.type === "audio_ack" && ws.data.protocol === 2) {
@@ -2038,6 +2072,8 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
                   protocolError(ws, "abort requires a valid turn id");
                   return;
                 }
+                const waiting = ws.data.waitingUploads.get(msg.turnId);
+                if (waiting) waiting.cancelled = true;
                 if (ws.data.current?.turnId === msg.turnId) {
                   const current = ws.data.current;
                   if (current.streamSession && ws.data.finalizingSessions.has(current.streamSession)) {
@@ -2126,15 +2162,13 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
                 protocolError(ws, "live STT final queue is full", turnId);
                 return;
               }
-              if (frame.sequence !== 1 || ws.data.recentTurnIds.includes(turnId) ||
+              if (frame.sequence !== 1 || ws.data.waitingUploads.has(turnId) || ws.data.recentTurnIds.includes(turnId) ||
                   ws.data.current?.turnId === turnId || ws.data.pending?.turnId === turnId) {
                 protocolError(ws, "duplicate turn or invalid first live PCM sequence", turnId);
                 return;
               }
               if (capture && !capture.finalizing) {
-                capture.abort.abort();
-                capture.session?.abort();
-                capture.pendingPcm = [];
+                retireCapture(ws.data, capture);
               }
               const abort = new AbortController();
               capture = {
@@ -2146,9 +2180,11 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
               ws.data.liveCapture = capture;
               const owner = capture;
               const openOwner = (): void => {
-                if (owner.abort.signal.aborted || (!owner.finalizing && ws.data.liveCapture !== owner)
+                if (owner.order <= ws.data.lastAdmittedOrder || ws.data.waitingUploads.get(owner.turnId)?.cancelled
+                    || ws.data.departed || owner.abort.signal.aborted || (!owner.finalizing && ws.data.liveCapture !== owner)
                     || !accepting || !sockets.has(ws)) {
                   owner.failed = true;
+                  if (ws.data.liveCapture === owner) ws.data.liveCapture = null;
                   owner.failure ??= new LiveSttError("aborted", new Error("live capture was aborted before opening"));
                   owner.pendingPcm = [];
                   return;
@@ -2274,16 +2310,27 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
             protocolError(ws, `audio must be an uncompressed PCM WAV no longer than ${MAX_TURN_AUDIO_MS / 1_000} seconds`, turnId);
             return;
           }
+          // Bound the WAVs retained across asynchronous recognition waits.
+          if (ws.data.waitingUploads.has(turnId) || ws.data.recentTurnIds.includes(turnId)) {
+            protocolError(ws, "duplicate or replayed turn id", turnId);
+            return;
+          }
+          if (ws.data.waitingUploads.size >= MAX_WAITING_LIVE_FINALS) {
+            protocolError(ws, "audio upload queue is full", turnId);
+            return;
+          }
           // Binary frame = a complete utterance WAV.
           const wav = new Uint8Array(u8.byteLength);
           wav.set(u8);
           const capture = ws.data.liveCapture?.turnId === turnId ? ws.data.liveCapture : null;
           const inputOrder = capture?.order ?? ++nextCaptureOrder;
+          const upload: WaitingUpload = { order: inputOrder, cancelled: false };
+          ws.data.waitingUploads.set(turnId, upload);
+          waitingId = turnId;
           if (capture) { capture.finalizing = true; if (capture.failed) ws.data.liveCapture = null; }
           else if (ws.data.liveCapture && !ws.data.liveCapture.finalizing
                    && ws.data.liveCapture.order < inputOrder) {
-            ws.data.liveCapture.abort.abort(); ws.data.liveCapture.session?.abort();
-            ws.data.liveCapture.pendingPcm = []; ws.data.liveCapture = null;
+            retireCapture(ws.data, ws.data.liveCapture);
           }
           const endSession = (): Promise<string> => {
             if (!capture?.session || capture.failed) return Promise.reject(capture?.failure ?? new LiveSttError("never_opened", new Error("live stream never opened")));
@@ -2317,7 +2364,8 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
           else if (!capture && endedCaptureFinals.size) {
             await Promise.allSettled([...endedCaptureFinals]);
           }
-          if (!sockets.has(ws) || !accepting) return;
+          if (!sockets.has(ws) || !accepting || ws.data.departed || upload.cancelled
+              || inputOrder <= ws.data.lastAdmittedOrder) return;
           const candidate = barges.get(ws);
           let acceptedFinal = streamFinal;
           if (candidate && (ws.data.protocol === 1 || candidate.id === turnId)) {
@@ -2341,7 +2389,9 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
             try {
               // Batch STT is intentional here: no speculative brain work or
               // live-capture seat may replace the retained reply.
+              const started = performance.now();
               text = (await opts.onBargeTranscribe!(wav.buffer, signal)).trim();
+              upload.bargeSttMs = performance.now() - started;
               if (text.length > 16_384) throw new Error("barge transcript too long");
             } catch {
               text = ""; // recognition failure preserves the original reply
@@ -2349,7 +2399,7 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
               clearTimeout(deadline);
               releaseJob();
             }
-            if (barges.get(ws) !== candidate || !sockets.has(ws) || !accepting) return;
+            if (barges.get(ws) !== candidate || !sockets.has(ws) || !accepting || ws.data.departed) return;
             if (signal.aborted) text = "";
             if (text && opts.ignoreBackchannels !== false && isBackchannel(text)) {
               // "mm-hmm" over the reply means "keep going": reject it like an
@@ -2364,7 +2414,9 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
             if (!text) return;
             acceptedFinal = Promise.resolve(text);
           }
-          await queueTurn(ws, wav.buffer, turnId, acceptedFinal, capture?.firstPartialMs, capture?.session ?? undefined, inputOrder).catch((err: unknown) => {
+          ws.data.waitingUploads.delete(turnId);
+          waitingId = undefined;
+          await queueTurn(ws, wav.buffer, turnId, upload, acceptedFinal, capture).catch((err: unknown) => {
             const detail = err instanceof Error ? err.message : String(err);
             log("error", `web-voice queue failed: ${detail}`);
             protocolError(ws, "turn queue failed", turnId);
@@ -2374,6 +2426,10 @@ export function startWebVoiceServer(opts: WebVoiceServerOptions): WebVoiceHandle
             log("error", `web-voice socket message failed: ${detail}`);
             protocolError(ws, "socket message failed");
           } finally {
+            if (waitingId !== undefined) {
+              ws.data.waitingUploads.delete(waitingId);
+              rememberTurn(ws.data, waitingId);
+            }
             releaseSocketCallback();
           }
         },

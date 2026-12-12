@@ -449,7 +449,7 @@ test("an empty terminal transcript is not backfilled from the partials", async (
   try {
     await expect(withGuard(
       transcribeLive(wav.path, candidate(server.port), { timeoutMs: 250 }),
-    )).rejects.toThrow("empty final transcript");
+    )).resolves.toMatchObject({ text: "" });
   } finally {
     server.stop(true);
     rmSync(wav.dir, { recursive: true, force: true });
@@ -727,3 +727,31 @@ test("live stream accepts a response whose zero chunk carries trailer fields", a
     rmSync(wav.dir, { recursive: true, force: true });
   }
 }, 1_000);
+
+test("Nemotron replay sends 16 kHz PCM at the original duration", async () => {
+  const wav = writeWavFixture(0.1, 24_000);
+  let request = "";
+  const server = Bun.listen({
+    hostname: "127.0.0.1", port: 0,
+    socket: {
+      data(socket, bytes) {
+        request += bytes.toString("latin1");
+        if (!request.endsWith("\r\n0\r\n\r\n")) return;
+        socket.write("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        writeChunk(socket, 'data: {"type":"transcript.text.done","text":"ok"}\n\n');
+        socket.end("0\r\n\r\n");
+      },
+    },
+  });
+  try {
+    const result = await transcribeLive(wav.path, {
+      ...candidate(server.port), model: "nemotron", chunkMs: 100,
+    }, { timeoutMs: 1000 });
+    expect(result.audioMs).toBe(100);
+    expect(request.split("\r\n")[0]).toContain("sample_rate=16000");
+    expect(request.split("\r\n\r\n")[1]?.split("\r\n")[0]).toBe((1600 * 2).toString(16));
+  } finally {
+    server.stop(true);
+    rmSync(wav.dir, { recursive: true, force: true });
+  }
+});
