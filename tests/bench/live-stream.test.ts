@@ -449,7 +449,7 @@ test("an empty terminal transcript is not backfilled from the partials", async (
   try {
     await expect(withGuard(
       transcribeLive(wav.path, candidate(server.port), { timeoutMs: 250 }),
-    )).rejects.toThrow("empty final transcript");
+    )).resolves.toMatchObject({ text: "" });
   } finally {
     server.stop(true);
     rmSync(wav.dir, { recursive: true, force: true });

@@ -424,8 +424,12 @@ export async function transcribeLive(
     } else if (event.type === "transcript.text.done") {
       // The last terminal event wins because its text is the transcript scored;
       // replacing both fields keeps that transcript paired with its own timing.
+      if (typeof event.text !== "string") {
+        failure ??= new Error("terminal transcript text must be a string");
+        return true;
+      }
       doneAt = at;
-      finalText = event.text ?? "";
+      finalText = event.text;
     }
     return true;
   };
@@ -657,9 +661,6 @@ export async function transcribeLive(
   // A terminal event wins even when it is empty: the model said it heard
   // nothing, and the partials it has already retracted are not a substitute.
   const text = finalText as string;
-  if (!text.trim()) {
-    throw new Error("stream ended with an empty final transcript");
-  }
 
   return {
     text: text.trim(),

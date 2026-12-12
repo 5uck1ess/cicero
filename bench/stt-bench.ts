@@ -26,16 +26,18 @@
  */
 import { readdirSync, existsSync } from "fs";
 import { join, basename, resolve } from "path";
-import { decodeWav } from "../src/platform/wav";
+import { decodeWavFile } from "../src/platform/wav";
 import { MlxWhisperProvider } from "../src/backends/stt/mlx-whisper";
 import { FasterWhisperProvider } from "../src/backends/stt/faster-whisper";
-import type { STTProvider } from "../src/backends/stt/provider";
+import { compileShellCommand } from "../src/executor/shell-template";
+import { runBoundedCommand } from "../src/process/bounded-command";
 import { sanitizeLabel } from "../src/text-utils";
 import { normalizeForWer, wordErrorRate } from "./stt/wer";
 import { transcribeLive, type LiveStreamConnect } from "./stt/live-stream";
+import { withVoxLockReplay, type ReplayOptions } from "./stt/voxlock-replay";
 import type { Candidate, Clip, ProviderCandidate, StreamCandidate } from "./stt/types";
 
-interface Args { clipsDir: string; candidatesFile: string; runs: number; termsFile?: string }
+interface Args { clipsDir: string; candidatesFile: string; runs: number; termsFile?: string; replay?: ReplayOptions }
 
 const MAX_SURFACED_ERROR_CHARS = 512;
 
@@ -50,10 +52,23 @@ function parseArgs(argv: string[]): Args {
     const i = argv.indexOf(flag);
     return i >= 0 ? argv[i + 1] : undefined;
   };
+  let replay: ReplayOptions | undefined;
+  if (argv.some(arg => arg.startsWith("--voxlock-"))) {
+    const enrollment = get("--voxlock-enroll");
+    const modelDir = get("--voxlock-model-dir");
+    const venv = get("--voxlock-venv") ?? ".venv-voxlock";
+    if (!enrollment || !modelDir || [enrollment, modelDir, venv].some(value => !value || value.startsWith("--"))) {
+      throw new Error("Supply --voxlock-enroll and --voxlock-model-dir together");
+    }
+    replay = { enrollment: resolve(enrollment), modelDir: resolve(modelDir), venv: resolve(venv) };
+  }
+  const runs = Number(get("--runs") ?? process.env.BENCH_RUNS ?? 3);
+  if (!Number.isSafeInteger(runs) || runs < 1) throw new Error("--runs needs a positive integer");
   return {
+    replay,
     clipsDir: resolve(get("--clips") ?? "bench/stt/clips"),
     candidatesFile: resolve(get("--candidates") ?? "bench/stt/candidates.json"),
-    runs: Math.max(1, Number(get("--runs") ?? process.env.BENCH_RUNS ?? 3)),
+    runs,
     termsFile: get("--terms") ? resolve(get("--terms")!) : undefined,
   };
 }
@@ -110,7 +125,7 @@ async function loadClips(dir: string): Promise<Clip[]> {
     const reference = (await Bun.file(path.replace(/\.wav$/i, ".txt")).text()).trim();
     let durationSec = 0;
     try {
-      const { samples, sampleRate } = decodeWav(await Bun.file(path).arrayBuffer());
+      const { samples, sampleRate } = await decodeWavFile(path);
       durationSec = samples.length / sampleRate;
     } catch { /* leave 0 → RTF shown as n/a */ }
     out.push({ name: basename(path, ".wav"), path, reference, durationSec });
@@ -128,7 +143,7 @@ async function loadCandidates(file: string): Promise<Candidate[]> {
   return [{ name: "mlx-whisper (current)", kind: "provider", backend: "mlx-whisper", port: 8083 }];
 }
 
-function makeProvider(c: ProviderCandidate): STTProvider {
+function makeProvider(c: ProviderCandidate) {
   const cfg = { host: c.host, port: c.port, model: c.model };
   return c.backend === "faster-whisper" ? new FasterWhisperProvider(cfg) : new MlxWhisperProvider(cfg);
 }
@@ -143,19 +158,20 @@ async function makeRunner(
       console.warn(`  ⚠️  ${c.name}: server not healthy (start it first) — skipping`);
       return null;
     }
-    return async (audioPath) => (await provider.transcribe(audioPath)) ?? "";
+    return async (audioPath) => {
+      const result = await provider.transcribeResult(audioPath);
+      if (result.kind === "failure") throw new Error("STT provider failed");
+      return result.kind === "empty" ? "" : result.text;
+    };
   }
   // command candidate
   return async (audioPath) => {
-    const cmd = c.command.replaceAll("{audio}", audioPath);
-    const proc = Bun.spawn(["sh", "-c", cmd], { stdout: "pipe", stderr: "pipe" });
-    const [out, , exit] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (exit !== 0) throw new Error(`command exited ${exit}`);
-    return out.trim();
+    const { script, args } = compileShellCommand(c.command, { audio: audioPath });
+    const result = await runBoundedCommand(["sh", "-c", script, "cicero-stt-bench", ...args], {
+      timeoutMs: 90_000, outputLimitBehavior: "error",
+    });
+    if (result.exitCode !== 0) throw new Error(`command exited ${result.exitCode}`);
+    return result.stdout.text.trim();
   };
 }
 
@@ -198,11 +214,54 @@ interface Row {
   warmMs: number;       // median warm transcribe time
   coldMs: number;       // first (cold) transcribe time
   rtf: number;          // warmMs / audioDuration; <1 = faster than realtime
-  errors: number;       // clips that failed/empty
+  errors: number;       // clips with an incomplete or failed run
   clips: number;
   termHits?: number;
   termTotal?: number;
   streaming?: StreamStats;
+  isolation?: IsolationCounts;
+}
+
+interface IsolationCounts {
+  referenceWords: number;
+  targetErrors: number;
+  deletions: number;
+  backgroundClips: number;
+  backgroundLeaks: number;
+}
+
+/** Keep the historical mean per clip, and separate target speech from
+ * background-only clips so silencing the operator cannot look like a win. */
+class Accuracy {
+  clips = 0;
+  private sum = 0;
+  private terms = 0;
+  private hits = 0;
+  private counts: IsolationCounts = { referenceWords: 0, targetErrors: 0, deletions: 0, backgroundClips: 0, backgroundLeaks: 0 };
+
+  add(clip: Clip, transcript: string): void {
+    const result = wordErrorRate(clip.reference, transcript);
+    this.clips++;
+    this.sum += result.wer * 100;
+    if (result.refWords) {
+      this.counts.referenceWords += result.refWords;
+      this.counts.targetErrors += result.substitutions + result.deletions + result.insertions;
+      this.counts.deletions += result.deletions;
+    } else {
+      this.counts.backgroundClips++;
+      if (result.insertions) this.counts.backgroundLeaks++;
+    }
+    if (clip.expectedTerms) {
+      const scored = termHits(clip.expectedTerms, transcript);
+      this.hits += scored.hits;
+      this.terms += scored.total;
+    }
+  }
+
+  summary() {
+    return { meanWerPct: this.clips ? this.sum / this.clips : NaN, clips: this.clips,
+      termHits: this.hits, termTotal: this.terms, isolation: this.counts };
+  }
 }
 
 const emptyRow = (name: string, available: boolean, kind: Row["kind"]): Row =>
@@ -259,15 +318,13 @@ export async function benchStreamCandidate(c: StreamCandidate, clips: Clip[], ru
     return emptyRow(c.name, false, "stream");
   }
 
-  const wers: number[] = [];
+  const accuracy = new Accuracy();
   const firstDeltas: number[] = [];
   const finals: number[] = [];
   const totals: number[] = [];
   let deltasDuringAudio = 0;
   let deltas = 0;
   let errors = 0;
-  let hitCount = 0;
-  let termCount = 0;
 
   for (const clip of clips) {
     const clipFirst: number[] = [];
@@ -302,19 +359,13 @@ export async function benchStreamCandidate(c: StreamCandidate, clips: Clip[], ru
     // A clip counts only when every repetition finished. Scoring one that
     // failed run 2 of 3 mixes a median over one sample into a column read as a
     // median over three, and reports errors=0 for a clip that errored.
-    if (failed || !transcript) { errors++; continue; }
+    if (failed) { errors++; continue; }
 
     // Committed at the same point as the WER and latency medians below: past
     // the rejection, where the clip is known to have completed every run.
     deltas += clipDeltas;
     deltasDuringAudio += clipDeltasDuringAudio;
-    const { wer } = wordErrorRate(clip.reference, transcript);
-    wers.push(wer * 100);
-    if (clip.expectedTerms) {
-      const scored = termHits(clip.expectedTerms, transcript);
-      hitCount += scored.hits;
-      termCount += scored.total;
-    }
+    accuracy.add(clip, transcript);
     // A missing partial is a measured absence, not a sample to discard. Other
     // latency columns include every successful repetition, so this clip only
     // contributes first-delta latency when every repetition produced one.
@@ -330,16 +381,13 @@ export async function benchStreamCandidate(c: StreamCandidate, clips: Clip[], ru
   const paced = c.pace !== "fast";
   return {
     ...emptyRow(c.name, true, "stream"),
-    meanWerPct: wers.length ? wers.reduce((a, b) => a + b, 0) / wers.length : NaN,
+    ...accuracy.summary(),
     warmMs: median(totals),
     errors,
-    clips: wers.length,
-    termHits: hitCount,
-    termTotal: termCount,
     streaming: {
       // NaN, not 0, when a model emitted no partial at all — 0 would read as
       // "instant" in a latency column, which is the opposite of what happened.
-      firstDeltaMs: paced && firstDeltas.length === wers.length ? median(firstDeltas) : NaN,
+      firstDeltaMs: paced && firstDeltas.length === accuracy.clips ? median(firstDeltas) : NaN,
       finalAfterAudioMs: paced ? median(finals) : NaN,
       deltasDuringAudio: paced ? deltasDuringAudio : NaN,
       paced,
@@ -348,19 +396,17 @@ export async function benchStreamCandidate(c: StreamCandidate, clips: Clip[], ru
   };
 }
 
-async function benchCandidate(c: Candidate, clips: Clip[], runs: number): Promise<Row> {
+export async function benchCandidate(c: Candidate, clips: Clip[], runs: number): Promise<Row> {
   if (c.kind === "stream") return benchStreamCandidate(c, clips, runs);
 
   const runner = await makeRunner(c);
   if (!runner) return emptyRow(c.name, false, "batch");
 
-  const wers: number[] = [];
+  const accuracy = new Accuracy();
   const warmTimes: number[] = [];
   const coldTimes: number[] = [];
   const rtfs: number[] = [];
   let errors = 0;
-  let hitCount = 0;
-  let termCount = 0;
 
   for (const clip of clips) {
     const times: number[] = [];
@@ -373,22 +419,15 @@ async function benchCandidate(c: Candidate, clips: Clip[], runs: number): Promis
         const dt = performance.now() - t0;
         times.push(dt);
         if (r === 0) transcript = text; // score the first run's output
-        if (!text) failed = true;
       } catch (err: unknown) {
         failed = true;
         console.warn(`  ⚠️  ${c.name} / ${clip.name}: ${surfacedError(err)}`);
         break;
       }
     }
-    if (failed || !transcript) { errors++; continue; }
+    if (failed) { errors++; continue; }
 
-    const { wer } = wordErrorRate(clip.reference, transcript);
-    wers.push(wer * 100);
-    if (clip.expectedTerms) {
-      const scored = termHits(clip.expectedTerms, transcript);
-      hitCount += scored.hits;
-      termCount += scored.total;
-    }
+    accuracy.add(clip, transcript);
     if (times.length) {
       coldTimes.push(times[0]!);
       const warm = times.length > 1 ? median(times.slice(1)) : times[0]!;
@@ -401,14 +440,11 @@ async function benchCandidate(c: Candidate, clips: Clip[], runs: number): Promis
     name: c.name,
     kind: "batch",
     available: true,
-    meanWerPct: wers.length ? wers.reduce((a, b) => a + b, 0) / wers.length : NaN,
+    ...accuracy.summary(),
     warmMs: median(warmTimes),
     coldMs: median(coldTimes),
     rtf: median(rtfs),
     errors,
-    clips: wers.length,
-    termHits: hitCount,
-    termTotal: termCount,
   };
 }
 
@@ -495,6 +531,18 @@ export function renderStreamingTable(rows: Row[], showTerms = false): string {
   ].join("\n");
 }
 
+function renderIsolation(rows: Row[]): string {
+  const lines = ["| Candidate | Target WER % | Words deleted / reference | Background clips with speech / total |", "|---|---:|---:|---:|"];
+  for (const row of rows) {
+    const counts = row.isolation;
+    if (!counts) continue;
+    const { referenceWords, targetErrors, deletions, backgroundClips, backgroundLeaks } = counts;
+    const wer = referenceWords ? fmt(100 * targetErrors / referenceWords) : "n/a";
+    lines.push(`| ${row.name} | ${wer} | ${deletions} / ${referenceWords} | ${backgroundLeaks} / ${backgroundClips} |`);
+  }
+  return lines.join("\n");
+}
+
 async function main(): Promise<void> {
   const args = parseArgs(Bun.argv.slice(2));
   console.log("🎙️  Cicero STT bench\n");
@@ -518,11 +566,30 @@ async function main(): Promise<void> {
 
   const candidates = await loadCandidates(args.candidatesFile);
   const rows: Row[] = [];
-  for (const c of candidates) {
-    console.log(`▶ ${c.name} …`);
-    rows.push(await benchCandidate(c, clips, args.runs));
+  let isolationStats = "";
+  if (args.replay) {
+    await withVoxLockReplay(clips, args.replay, async (filtered, stats) => {
+      isolationStats = stats;
+      console.log(stats);
+      for (const c of candidates) {
+        console.log(`▶ ${c.name} · baseline and enrolled …`);
+        const raw = await benchCandidate(c, clips, args.runs);
+        const isolated = await benchCandidate(c, filtered, args.runs);
+        rows.push({ ...raw, name: c.name + " (raw)" }, { ...isolated, name: c.name + " (enrolled)" });
+        if (raw.clips !== clips.length || isolated.clips !== clips.length) {
+          throw new Error("Incomplete VoxLock comparison. Every candidate must finish both versions of every clip.");
+        }
+      }
+    });
+  } else {
+    for (const c of candidates) {
+      console.log(`▶ ${c.name} …`);
+      rows.push(await benchCandidate(c, clips, args.runs));
+    }
   }
 
+  const comparison = args.replay ? renderIsolation(rows) : "";
+  if (comparison) console.log(comparison);
   const table = renderTable(rows, !!args.termsFile);
   const streamTable = renderStreamingTable(rows, !!args.termsFile);
   console.log(`\n${table}\n`);
@@ -535,6 +602,7 @@ async function main(): Promise<void> {
     "",
     `Clips: ${clips.length} (${totalAudio.toFixed(1)}s), runs/clip: ${args.runs}`,
     "",
+    ...(isolationStats ? [isolationStats, "", "STT timings exclude isolation. The two stages ran separately.", "", comparison, ""] : []),
     "### Batch (whole-clip transcribe)",
     "",
     table,
