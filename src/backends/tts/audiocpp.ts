@@ -1,3 +1,4 @@
+import { audioCppSelection, audioCppUsable, createAudioCppInspector } from "../audiocpp-models";
 import { existsSync } from "node:fs";
 import { TTS_DEFAULT_PORTS, type TTSProvider, type TTSProviderConfig, type TTSOptions } from "./provider";
 import { startManagedServer, stopManagedServer, type ManagedProcess } from "../managed-server";
@@ -15,7 +16,6 @@ import {
   readBoundedArrayBuffer,
   readErrorDetail,
   requestTimeout,
-  responseIsOk,
 } from "../http-transfer";
 
 export interface AudioCppLocalRuntimePaths {
@@ -91,10 +91,7 @@ export class AudioCppProvider implements TTSProvider {
    * use or after the selected source fingerprint changes.
    */
   private heldReferences = new Map<string, AudioCppReferenceLease>();
-  /**
-   * Set when the served model rejects runtime style controls (pocket-tts
-   * refuses any `speed`, even 1.0). Renders then omit `speed` until stop() drains.
-   */
+  /** Cache explicit speed incompatibility until stop() drains. */
   private styleUnsupported = false;
 
   constructor(
@@ -103,7 +100,7 @@ export class AudioCppProvider implements TTSProvider {
   ) {
     this.host = config.host;
     this.port = config.port ?? TTS_DEFAULT_PORTS.audiocpp!;
-    this.model = config.model ?? "pocket-tts";
+    this.model = audioCppSelection("tts", config).model;
     this.voice = config.voice;
     this.refAudio = config.refAudio;
     this.voiceLibraryRoot = config.voiceLibraryRoot;
@@ -164,8 +161,12 @@ export class AudioCppProvider implements TTSProvider {
         }
 
         let detail = response.ok ? "" : await readErrorDetail(response);
-        if (!response.ok && payload.speed !== undefined && detail.includes("does not support runtime style controls")) {
-          // pocket-tts rejects any speed; latch it off and resend this sentence once.
+        if (!response.ok && payload.speed !== undefined && (
+          (response.status === 400 && detail.includes("speed is not supported by this model")) ||
+          detail.includes("does not support runtime style controls")
+        )) {
+          // New servers reject non-neutral speed at request validation. Older
+          // builds report a model-level style error, even for neutral speed.
           this.styleUnsupported = true;
           delete payload.speed;
           response = await fetch(url, { ...init, body: JSON.stringify(payload) });
@@ -270,16 +271,9 @@ export class AudioCppProvider implements TTSProvider {
   }
 
   async health(): Promise<boolean> {
-    try {
-      const res = await fetch(`${httpBase(this.host, this.port)}/v1/models`, {
-        signal: providerSignal(PROVIDER_TIMEOUT_MS.health),
-      });
-      return await responseIsOk(res);
-    } catch (err: unknown) {
-      const { log } = await import("../../logger");
-      log("info", `audiocpp health check failed: ${err instanceof Error ? err.message : String(err)}`);
-      return false;
-    }
+    const inspect = createAudioCppInspector(PROVIDER_TIMEOUT_MS.health);
+    return audioCppUsable(await inspect(httpBase(this.host, this.port),
+      audioCppSelection("tts", { model: this.model })));
   }
 
   start(): Promise<void> {

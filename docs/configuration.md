@@ -101,6 +101,16 @@ speech and shows partial captions. At speech end, the final live transcript
 feeds the ordinary turn pipeline. A failed live stream retries the full WAV via
 batch STT. The local microphone path continues to use batch STT.
 
+For the audio.cpp model ID `nemotron`, Cicero converts supported PCM and
+float WAV uploads to 16 kHz mono before batch recognition. This also applies
+to the streaming replay benchmark, so a 24 kHz Pocket TTS clip can be used
+for either test. Other model IDs keep their original sample rate. If you
+use a custom ID for Nemotron, supply 16 kHz mono audio.
+
+For audio.cpp voices, Cicero retries a sentence once without the speed
+setting when the model explicitly rejects speed or runtime style controls.
+It omits speed for that provider until the provider restarts.
+
 ### Cloud speech (paid)
 
 Cloud recognizers and voices run nothing on this machine and need an API key,

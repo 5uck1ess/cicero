@@ -35,6 +35,9 @@ test("CUDA speech cards distinguish audio.cpp from the Python sidecar and explai
   expect(page).toContain("Pocket TTS (audio.cpp)");
   expect(page).toContain("Pocket TTS (Python)");
   expect(page).toContain("Fast, accurate English ASR with Nemotron’s streaming model on an NVIDIA GPU; needs the audio.cpp build.");
+  expect(page).toContain("fields.streaming.checked = f.liveCaptions === true");
+  expect(page).toContain("Loads on first use");
+  expect(page).toContain("restart audio.cpp after saving");
   expect(page).toContain("Model weights are installed manually.");
   expect(page).toContain("scripts/provision-audiocpp.sh");
 });

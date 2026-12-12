@@ -159,9 +159,23 @@ port 8092. The Python **Pocket TTS (Python)** choice remains available as a
 separate sidecar. The page detects the audio.cpp binary, the selected model
 directory, port 8092, and whether a reachable server lists that model at
 `/v1/models`. It recommends audio.cpp for a `local-cuda` setup when the binary
-and model directory exist. If a server is running, it must list the model.
-When those conditions fail, the page keeps the usual faster-whisper or Kokoro
-recommendation.
+and model directory exist. A running server must list a compatible model.
+**Loads on first use** means the model is registered but currently unloaded.
+**Model listed** means the server did not report its load state. A missing
+model or a mismatched task keeps the usual faster-whisper or Kokoro
+recommendation. Returning to **Hear** restores your live captions choice.
+
+Run `cicero status` to see the selected model, reported mode, load state
+and running audio.cpp revision when available. These are read-only checks.
+A loaded model can still fail inference. Use **Hear** and **Play sample**
+to exercise recognition and synthesis.
+
+For a local installation, `cicero doctor` also compares the running server
+with the installed executable and the submodule revision committed in Cicero.
+A rebuild leaves an existing server running its previous code. Restart the
+owning service when idle to pick up the new binary. A custom build may differ
+from the repository pin by design. The provisioner syncs the submodule before
+building, so check the pin before using it on a custom checkout.
 
 Build audio.cpp with `scripts/provision-audiocpp.sh`. This script builds the
 CUDA server but does **not** download model weights. Place Nemotron weights in

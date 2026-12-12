@@ -33,7 +33,7 @@ test("each picker parses valid input and rejects malformed input", () => {
   expect(parseBoard({ id: "paperclip", allowBoard: true }, c, { env: {} })).toEqual({ id: "paperclip" });
   expect(() => parseBoard({ id: "paperclip" }, c, { env: {} })).toThrow("Allow task text to go to this board first");
   expect(parseBoard({ id: "none" }, c, { env: {} })).toEqual({ id: "none" });
-  expect(parseSpeech("stt", { id: "wyoming", host: "192.168.1.2", port: 10300 }, c).host).toBe("192.168.1.2");
+  expect(parseSpeech("stt", { id: "wyoming", host: "192.168.1.2", port: 10300 }, c)).toMatchObject({ host: "192.168.1.2" });
   for (const bad of ["http://localhost", "bad host", "999.999.999.999", "x".repeat(254)]) expect(() => parseSpeech("stt", { id: "wyoming", host: bad, port: 10300 }, c)).toThrow();
   expect(() => parseSpeech("stt", { id: "wyoming", host: "localhost", port: 70000 }, c)).toThrow();
   expect(() => parseSpeech("stt", { id: "audiocpp" }, c)).toThrow();
@@ -58,8 +58,8 @@ test("each picker parses valid input and rejects malformed input", () => {
       privacy: { mode, allow: ["telegram", "speech"] },
     });
     expect(() => parseSpeech("stt", { id: "wyoming", host: "192.168.1.2", port: 10300 }, p)).toThrow("Local speech engines keep audio on this machine");
-    expect(parseSpeech("stt", { id: "wyoming", host: "127.0.0.1", port: 10300 }, p).host).toBe("127.0.0.1");
-    expect(parseSpeech("stt", { id: "wyoming", host: "127.0.0.2", port: 10300 }, p).host).toBe("127.0.0.2");
+    expect(parseSpeech("stt", { id: "wyoming", host: "127.0.0.1", port: 10300 }, p)).toMatchObject({ host: "127.0.0.1" });
+    expect(parseSpeech("stt", { id: "wyoming", host: "127.0.0.2", port: 10300 }, p)).toMatchObject({ host: "127.0.0.2" });
     // A DNS name that merely starts with 127. can resolve anywhere.
     expect(() => parseSpeech("stt", { id: "wyoming", host: "127.example.com", port: 10300 }, p)).toThrow("Local speech engines keep audio on this machine");
   }
@@ -121,22 +121,22 @@ test("audio.cpp installed, model, and loaded status drive CUDA recommendations",
   const binary = audioCppLocalRuntimePaths(root).binary;
   const present = new Set([binary, audioCppModelPath(root, "stt"), audioCppModelPath(root, "tts")]);
   const deps = { checkout: root, exists: (path: string) => present.has(path), probePort: async (_host: string, port: number) => port === 8092,
-    fetcher: (async () => Response.json({ data: [{ id: "nemotron" }, { id: "pocket-tts" }] })) as typeof fetch };
+    fetcher: (async (_url: RequestInfo | URL) => Response.json({ data: [{ id: "nemotron" }, { id: "pocket-tts" }] })) as typeof fetch };
   const stt = await detectSpeech("stt", ctx("linux", true), deps);
   const tts = await detectSpeech("tts", ctx("linux", true), deps);
-  expect(stt.status.audiocpp).toEqual({ installed: true, running: true, modelPresent: true, modelLoaded: true });
+  expect(stt.status.audiocpp).toEqual({ installed: true, running: true, modelPresent: true, modelLoaded: null, modelState: "listed" });
   expect(stt.recommended).toBe("audiocpp");
   expect(tts.recommended).toBe("audiocpp");
   present.delete(audioCppModelPath(root, "stt"));
   expect((await detectSpeech("stt", ctx("linux", true), deps)).recommended).toBe("faster-whisper");
   present.add(audioCppModelPath(root, "stt"));
-  const wrongModel = { ...deps, fetcher: (async () => Response.json({ data: [{ id: "other" }] })) as typeof fetch };
+  const wrongModel = { ...deps, fetcher: (async (_url: RequestInfo | URL) => Response.json({ data: [{ id: "other" }] })) as typeof fetch };
   expect((await detectSpeech("stt", ctx("linux", true), wrongModel)).recommended).toBe("faster-whisper");
   const offline = { ...deps, probePort: async () => false };
   const stopped = await detectSpeech("stt", ctx("linux", true), offline);
   expect(stopped.recommended).toBe("audiocpp");
   expect(stopped.status.audiocpp?.modelLoaded).toBeNull();
-  const unverified = { ...deps, fetcher: (async () => new Response("down", { status: 503 })) as typeof fetch };
+  const unverified = { ...deps, fetcher: (async (_url: RequestInfo | URL) => new Response("down", { status: 503 })) as typeof fetch };
   expect((await detectSpeech("stt", ctx("linux", true), unverified)).recommended).toBe("faster-whisper");
   present.delete(binary);
   expect((await detectSpeech("tts", ctx("linux", true), deps)).recommended).toBe("kokoro");
@@ -148,7 +148,7 @@ test("all picker contributions preserve defaults and round-trip through loadConf
   for (const id of ["brain", "board", "stt", "tts"]) { const step = pick(id); const choice = step.parseChoice(choices[id], { ...c, draft }, { env: {} }); draft = mergeDraft(draft, step.contribute({ ...c, draft }, choice)); }
   expect(draft.brain.mode).toBe("subprocess");
   const home = mkdtempSync(join(tmpdir(), "cicero-pickers-"));
-  try { writeFileSync(join(home, "config.yaml"), renderDraft(draft)); const loaded = loadConfig({}, { home }); expect(loaded.brain.backend).toBe("codex"); expect(loaded.llmBackend.backend).toBe("ollama"); expect(loaded.notify.kanban?.preset).toBe("hermes"); }
+  try { writeFileSync(join(home, "config.yaml"), renderDraft(draft)); const loaded = loadConfig({}, { home }); expect(loaded.brain.backend).toBe("codex"); expect(loaded.llmBackend.backend).toBe("ollama"); expect(loaded.notify?.kanban?.preset).toBe("hermes"); }
   finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -156,7 +156,7 @@ test("API state masks stored API keys", async () => {
   let handler: (req: Request) => Response | Promise<Response> = () => new Response();
   const serve = ((options: { fetch: typeof handler }) => { handler = options.fetch; return { port: 9999, stop() {} }; }) as unknown as typeof Bun.serve;
   const home = mkdtempSync(join(tmpdir(), "cicero-picker-server-"));
-  const server = await startSetupServer({ home, serve, output: () => {}, systemDeps: { platform: () => "linux", arch: () => "x64", release: () => "6.8", which: () => null, exists: () => true, statfs: () => ({ bavail: 1, bsize: 1 }) as ReturnType<typeof import("node:fs")["statfsSync"]> }, pickerDeps: { fetcher: (async (input: RequestInfo | URL) => String(input).includes("example.test") ? Response.json({ data: [{ id: "m" }, { id: "m2" }] }) : new Response("down", { status: 503 })) as typeof fetch, which: () => null, runCommand: async () => command("invalid-json") }, check: async () => [{ name: "config", level: "ok", detail: "synthetic-super-secret" }] });
+  const server = await startSetupServer({ home, serve, output: () => {}, systemDeps: { platform: () => "linux", arch: () => "x64", release: () => "6.8", which: () => null, exists: () => true, statfs: () => ({ bavail: 1, bsize: 1 }) as import("node:fs").StatsFs }, pickerDeps: { fetcher: (async (input: RequestInfo | URL) => String(input).includes("example.test") ? Response.json({ data: [{ id: "m" }, { id: "m2" }] }) : new Response("down", { status: 503 })) as typeof fetch, which: () => null, runCommand: async () => command("invalid-json") }, check: async () => [{ name: "config", level: "ok", detail: "synthetic-super-secret" }] });
   try {
     const send = (path: string, body?: object) => handler(new Request(`http://127.0.0.1:9999${path}`, { method: body ? "POST" : "GET", headers: { host: "127.0.0.1:9999", "x-cicero-setup-token": server.token, ...(body ? { "x-cicero-setup-csrf": "1" } : {}) }, body: body ? JSON.stringify(body) : undefined }));
     const listed = await (await send("/api/provider-models", { choice: { id: "openai-compatible", baseUrl: "https://example.test/v1", apiKey: "synthetic-super-secret" } })).json() as { models: string[] };
@@ -180,4 +180,32 @@ test("API state masks stored API keys", async () => {
     expect(failedProbe.detected.probe.ok).toBe(false);
     expect(failedProbe.yaml).not.toContain("kanban:");
   } finally { await server.stop(); rmSync(home, { recursive: true, force: true }); }
+});
+
+test("CUDA setup distinguishes an idle model from the wrong task without leaking server paths", async () => {
+  const detect = (task: string) => detectSpeech("stt", ctx("linux", true), {
+    exists: () => true, probePort: async () => true,
+    fetcher: (async (_url: RequestInfo | URL) => Response.json({ data: [
+      { id: "nemotron", task, mode: "offline", loaded: false, path: "synthetic-private-path" },
+    ] })) as typeof fetch,
+  });
+  const idle = await detect("asr");
+  expect(idle.recommended).toBe("audiocpp");
+  expect(idle.status.audiocpp?.modelLoaded).toBe(false);
+  expect(idle.status.audiocpp?.modelState).toBe("cold");
+  expect(idle.status.audiocpp?.modelMode).toBe("offline");
+  expect(JSON.stringify(idle)).not.toContain("synthetic-private-path");
+  const mismatch = await detect("tts");
+  expect(mismatch.status.audiocpp?.modelState).toBe("wrong-task");
+  expect(mismatch.recommended).toBe("faster-whisper");
+});
+
+test("reopening Hear restores the local live captions choice independently of the running model", async () => {
+  const context = ctx("linux", true);
+  const deps = { probePort: async () => false, exists: () => true };
+  const saved = new Map([["stt", { id: "audiocpp", streaming: true }]]);
+  const first = await detectSpeech("stt", context, deps);
+  expect(first.liveCaptions).toBe(false);
+  const again = await detectSpeech("stt", { ...context, choices: saved }, deps);
+  expect(again.liveCaptions).toBe(true);
 });

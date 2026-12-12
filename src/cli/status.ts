@@ -1,3 +1,5 @@
+import { redactSecrets } from "../redact";
+import { audioCppSelection, audioCppUsable, createAudioCppInspector, type AudioCppCheck, type AudioCppSelection } from "../backends/audiocpp-models";
 import { constants as fsConstants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { extname, isAbsolute, resolve } from "node:path";
@@ -49,7 +51,10 @@ export interface StatusProbeRequest {
   url: string;
   headers?: Record<string, string>;
   signal: AbortSignal;
+  audioCpp?: AudioCppSelection;
 }
+
+type EndpointProbe = (request: StatusProbeRequest) => Promise<boolean | AudioCppCheck>;
 
 type ConcreteTerminal = Exclude<CiceroConfig["terminal"], "auto">;
 
@@ -174,6 +179,12 @@ function cloudSpeechPlan(
   return { summary, request: { url: cloud.keyProbe.url, headers: cloud.keyProbe.headers(apiKey) } };
 }
 
+function audioCppPlan(role: "stt" | "tts", config: STTProviderConfig | TTSProviderConfig, port: number): EndpointPlan {
+  const audioCpp = audioCppSelection(role, config);
+  const url = httpBase(config.host, port) + "/v1/models";
+  return { summary: networkSummary("audiocpp", url, redactSecrets(audioCpp.model)), request: { url, audioCpp } };
+}
+
 function sttPlan(config: STTProviderConfig, env: Record<string, string | undefined>): EndpointPlan {
   const backend = config.backend ?? "unknown";
   const hintSummary = `${config.language ? ` · language ${concise(config.language, 64)}` : ""} · vocabulary ${config.vocabulary?.length ?? 0} terms${config.streaming ? " · live streaming" : ""}`;
@@ -193,7 +204,7 @@ function sttPlan(config: STTProviderConfig, env: Record<string, string | undefin
   if (port !== undefined) {
     if (backend === "mlx-whisper") return withHints(httpEndpoint(backend, config.host, port, "/", config.model));
     if (backend === "faster-whisper") return withHints(httpEndpoint(backend, config.host, port, "/health", config.model));
-    if (backend === "audiocpp") return withHints(httpEndpoint(backend, config.host, port, "/v1/models", config.model));
+    if (backend === "audiocpp") return withHints(audioCppPlan("stt", config, port));
   }
   return withHints({
     summary: unknownEndpointSummary(backend, config.host, port, config.model),
@@ -234,7 +245,8 @@ function ttsPlan(
     return nativeEndpoint(backend, config.host, port ?? 10200, config.model);
   }
   if (port !== undefined) {
-    if (["mlx-audio", "kokoro", "pocket-tts", "audiocpp"].includes(backend)) {
+    if (backend === "audiocpp") return audioCppPlan("tts", config, port);
+    if (["mlx-audio", "kokoro", "pocket-tts"].includes(backend)) {
       return httpEndpoint(backend, config.host, port, "/v1/models", config.model);
     }
     if (backend === "vibevoice") {
@@ -320,7 +332,7 @@ export async function httpStatusProbe(request: StatusProbeRequest): Promise<bool
 async function probePlan(
   name: string,
   plan: EndpointPlan,
-  probe: (request: StatusProbeRequest) => Promise<boolean>,
+  probe: EndpointProbe,
   timeoutMs: number,
   skipReason?: string,
 ): Promise<StatusLine> {
@@ -350,6 +362,14 @@ async function probePlan(
       probe({ ...plan.request!, signal: controller.signal }),
       deadline,
     ]).catch(() => false);
+    if (typeof healthy !== "boolean") {
+      return {
+        name,
+        level: !audioCppUsable(healthy) ? "fail" : healthy.state === "cold" ? "info"
+          : plan.request.audioCpp?.live && !healthy.mode ? "warn" : "ok",
+        detail: `${plan.summary} · ${healthy.detail}`,
+      };
+    }
     return {
       name,
       level: healthy ? "ok" : "fail",
@@ -484,7 +504,7 @@ async function binaryAvailable(
 async function checkBrain(
   config: RuntimeConfig,
   env: Record<string, string | undefined>,
-  probe: (request: StatusProbeRequest) => Promise<boolean>,
+  probe: EndpointProbe,
   which: (value: string) => string | null,
   isExecutable: (path: string) => Promise<boolean>,
   timeoutMs: number,
@@ -718,7 +738,10 @@ export async function collectStatus(
   const env = dependencies.env ?? process.env;
   const platform = dependencies.platform ?? process.platform;
   const inspect = dependencies.inspectDaemon ?? inspectDaemonPidFile;
-  const probe = dependencies.probe ?? httpStatusProbe;
+  const inspectAudio = createAudioCppInspector(timeoutMs, true);
+  const probe = dependencies.probe ?? ((request: StatusProbeRequest) => request.audioCpp
+    ? inspectAudio(new URL(request.url).origin, request.audioCpp)
+    : httpStatusProbe(request));
   const which = dependencies.which ?? ((binary: string) => Bun.which(binary));
   const isExecutable = dependencies.isExecutable ?? executableFile;
   const createTerminal = dependencies.createTerminal ?? createTerminalAdapter;

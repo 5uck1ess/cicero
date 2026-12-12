@@ -433,7 +433,17 @@ function stateLabel(option, f) {
   var inst = f.installed && f.installed[option];
   if (inst !== undefined) { var ok = typeof inst === 'object' ? inst.found : inst; return ok ? ['Installed', true] : ['Not found', false]; }
   var st = f.status && f.status[option];
-  if (st) { if (!st.installed) return ['Not installed', false]; if (st.modelPresent === false) return ['Model missing', false]; if (st.running && st.modelLoaded !== undefined && st.modelLoaded !== true) return [st.modelLoaded === null ? 'Model not verified' : 'Model not loaded', false]; if (st.running) return ['Running', true]; return ['Installed', true]; }
+  if (st) {
+    if (!st.installed) return ['Not installed', false];
+    if (st.modelPresent === false) return ['Model missing', false];
+    if (!st.running) return ['Installed', true];
+    if (st.modelState === 'cold') return ['Loads on first use', true];
+    if (st.modelState === 'listed') return ['Model listed', true];
+    if (st.modelState === 'missing') return ['Model missing', false];
+    if (st.modelState === 'wrong-task') return ['Wrong model task', false];
+    if (st.modelState && st.modelState !== 'loaded') return ['Model not verified', false];
+    return ['Running', true];
+  }
   return null;
 }
 function field(label, input) { return h('label', { class: 'field' }, [h('span', { text: label }), input]); }
@@ -845,7 +855,11 @@ function renderPicker(id, step) {
     }
     if (id === 'board' && o === 'paperclip' && !f.paperclipEnv) fields.companyId = textInput(''), box.append(field('Paperclip company ID (blank uses your paperclipai context)', fields.companyId));
     if ((id === 'stt' || id === 'tts') && o === 'wyoming') { fields.host = textInput('127.0.0.1'); fields.port = textInput(id === 'stt' ? '10300' : '10200', 'number'); box.append(field('Server host', fields.host), field('Port', fields.port)); }
-    if (id === 'stt' && o === 'audiocpp') { fields.streaming = h('input', { type: 'checkbox' }); box.append(h('label', { class: 'check-inline' }, [fields.streaming, document.createTextNode('Stream browser speech for live captions (requires Nemotron mode: streaming)')])); }
+    if (id === 'stt' && o === 'audiocpp') {
+      fields.streaming = h('input', { type: 'checkbox' });
+      fields.streaming.checked = f.liveCaptions === true;
+      box.append(h('label', { class: 'check-inline' }, [fields.streaming, document.createTextNode('Stream browser speech for live captions (requires Nemotron mode: streaming)')]));
+    }
     var cloudSpeech = (id === 'stt' || id === 'tts') && f.cloudSpeech && f.cloudSpeech[o];
     if (cloudSpeech) {
       // The key goes to Cicero's own setup server and into config.yaml (owner-only).
@@ -869,6 +883,9 @@ function renderPicker(id, step) {
       box.append(h('p', { class: 'detail', text: (id === 'stt' ? 'Your microphone audio' : 'Reply text') + ' is sent to ' + cloudSpeech.egressHost + '. Choosing it adds "speech" to your privacy policy.' + (cloudSpeech.liveStream ? ' Transcribes while you talk, so replies start sooner.' : '') }));
     }
     var engine = f.status && f.status[o];
+    if (fields.streaming && engine && engine.modelMode === 'offline') {
+      box.append(h('small', { text: 'Nemotron is running in offline mode. If you enable live captions, restart audio.cpp after saving.' }));
+    }
     if (id === 'tts' && o !== 'elevenlabs' && (cloudSpeech || (engine && engine.running))) {
       var sampleRow = h('div', { class: 'actions' });
       var sampleNote = h('small');
@@ -908,7 +925,13 @@ function renderPicker(id, step) {
       if (o === 'audiocpp') {
         var modelDir = id === 'stt' ? 'vendor/audio.cpp/models/nemotron-3.5-asr-streaming-0.6b' : 'vendor/audio.cpp/models/pocket-tts';
         if (!speechStatus.modelPresent) panel.append(h('p', { text: 'Model weights are installed manually. Put the ' + (id === 'stt' ? 'Nemotron' : 'Pocket TTS') + ' model in ' + modelDir + '. The build script does not download models.' }));
-        else if (speechStatus.running && speechStatus.modelLoaded !== true) panel.append(h('p', { text: speechStatus.modelLoaded === null ? 'Port 8092 is reachable, but /v1/models could not be checked. Check the server and try again.' : 'Port 8092 is reachable, but /v1/models does not list ' + (id === 'stt' ? 'nemotron' : 'pocket-tts') + '. Check servers/audiocpp_server.local.json and restart the server.' }));
+        else if (speechStatus.running) {
+          var model = id === 'stt' ? 'nemotron' : 'pocket-tts';
+          var reason = speechStatus.modelState === 'wrong-task' ? model + ' needs task "' + (id === 'stt' ? 'asr' : 'tts') + '".'
+            : speechStatus.modelState === 'missing' ? '/v1/models does not list ' + model + '.'
+            : 'Could not verify ' + model + ' on port 8092.';
+          panel.append(h('p', { text: reason + ' Check servers/audiocpp_server.local.json and restart audio.cpp after any changes.' }));
+        }
         panel.append(h('p', {}, [h('a', { href: 'https://github.com/5uck1ess/cicero/blob/main/docs/voice-cloning.md', target: '_blank', rel: 'noopener noreferrer', text: 'Read audio.cpp setup guidance' })]));
       }
       var again = h('div', { class: 'actions' });

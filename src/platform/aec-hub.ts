@@ -1,13 +1,10 @@
 import { log } from "../logger";
 import { join, dirname } from "path";
 import { existsSync } from "fs";
-import {
-  MAX_DECODED_WAV_DURATION_MS,
-  MAX_WAV_SAMPLE_RATE,
-  MIN_WAV_SAMPLE_RATE,
-  decodeWav,
-} from "./wav";
+import { decodeWav, floatToS16LE, resampleTo16k } from "./wav";
 import { terminateDirectChild } from "../process/direct-child";
+
+export { floatToS16LE, resampleTo16k } from "./wav";
 
 const DEFAULT_PLAYBACK_WRITE_TIMEOUT_MS = 2_000;
 const DEFAULT_MAX_PENDING_PLAYBACK_BYTES = 512 * 1024;
@@ -40,40 +37,6 @@ export class AecReleaseUnconfirmedError extends Error {
 export function pcm16kFromWav(buffer: ArrayBuffer): Uint8Array {
   const { samples, sampleRate } = decodeWav(buffer);
   return floatToS16LE(resampleTo16k(samples, sampleRate));
-}
-
-/** Linear-interpolation resample of mono float PCM to 16 kHz. */
-export function resampleTo16k(samples: Float32Array, srcRate: number): Float32Array {
-  if (!Number.isInteger(srcRate) || srcRate < MIN_WAV_SAMPLE_RATE || srcRate > MAX_WAV_SAMPLE_RATE) {
-    throw new Error(`unsupported source sample rate: ${srcRate}`);
-  }
-  const durationMs = (samples.length / srcRate) * 1_000;
-  if (!Number.isFinite(durationMs) || durationMs > MAX_DECODED_WAV_DURATION_MS) {
-    throw new Error(`source audio exceeds the ${MAX_DECODED_WAV_DURATION_MS}ms resample limit`);
-  }
-  if (srcRate === 16000 || samples.length === 0) return samples;
-  const ratio = 16000 / srcRate;
-  const outLen = Math.max(1, Math.round(samples.length * ratio));
-  const out = new Float32Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const pos = i / ratio;
-    const i0 = Math.floor(pos);
-    const i1 = Math.min(i0 + 1, samples.length - 1);
-    const frac = pos - i0;
-    out[i] = samples[i0] * (1 - frac) + samples[i1] * frac;
-  }
-  return out;
-}
-
-/** Mono float [-1,1] → signed 16-bit little-endian bytes. */
-export function floatToS16LE(samples: Float32Array): Uint8Array {
-  const out = new Uint8Array(samples.length * 2);
-  const dv = new DataView(out.buffer);
-  for (let i = 0; i < samples.length; i++) {
-    const v = Math.max(-1, Math.min(1, samples[i]));
-    dv.setInt16(i * 2, Math.round(v * 32767), true);
-  }
-  return out;
 }
 
 /** Path to the built echo-cancelling helper (see `bun run build:aec`). */

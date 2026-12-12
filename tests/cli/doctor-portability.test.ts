@@ -19,6 +19,11 @@ import {
 } from "../../src/cli/doctor";
 
 const realFetch = globalThis.fetch;
+const unavailableFetch: typeof fetch = Object.assign(
+  async () => new Response("down", { status: 503 }),
+  { preconnect() {} },
+);
+const localBrain = { backend: "ollama", mode: "subprocess" } as const;
 const realElevenLabsKey = process.env.ELEVENLABS_API_KEY;
 const cleanupDirs: string[] = [];
 
@@ -66,7 +71,7 @@ afterEach(() => {
 
 describe("doctor setup hints", () => {
   test("reports the live audio.cpp model-mode requirement", async () => {
-    globalThis.fetch = (async () => new Response("{}", { status: 200 })) as typeof fetch;
+    globalThis.fetch = (async (_url: RequestInfo | URL) => new Response("{}", { status: 200 })) as typeof fetch;
     const raw = structuredClone(DEFAULT_CONFIG);
     raw.headless = true;
     raw.stt = { backend: "audiocpp", host: "gpu.example.test", port: 8092, model: "nemotron", streaming: true };
@@ -111,7 +116,7 @@ describe("doctor setup hints", () => {
 
   test("reports the real Claude binary and rejects tab injection without a terminal", async () => {
     try {
-      globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+      globalThis.fetch = unavailableFetch;
       const requested: string[] = [];
       const config = new RuntimeConfig({
         ...structuredClone(DEFAULT_CONFIG),
@@ -137,7 +142,7 @@ describe("doctor setup hints", () => {
 
   test("probes HTTP brains and recognizes every documented token placeholder", async () => {
     try {
-      globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+      globalThis.fetch = unavailableFetch;
       const config = new RuntimeConfig({
         ...structuredClone(DEFAULT_CONFIG),
         headless: true,
@@ -160,11 +165,11 @@ describe("doctor setup hints", () => {
 
   test("reports missing OpenSSL only when automatic web TLS still needs generation", async () => {
     const home = await mkdtemp(join(tmpdir(), "cicero-doctor-tls-test-"));
-    globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+    globalThis.fetch = unavailableFetch;
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       web_voice: {
         enabled: true,
         token: "doctor-test-token-long-enough",
@@ -205,11 +210,11 @@ describe("doctor setup hints", () => {
   });
 
   test("checks configured tunnel providers through the injected binary resolver", async () => {
-    globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+    globalThis.fetch = unavailableFetch;
     const base = {
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" as const },
+      brain: localBrain,
       web_voice: {
         enabled: true,
         token: "doctor-test-token-long-enough",
@@ -241,7 +246,7 @@ describe("doctor setup hints", () => {
 
   test("requires ffmpeg when the configured TTS graph supports voice provisioning", async () => {
     try {
-      globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+      globalThis.fetch = unavailableFetch;
       const config = new RuntimeConfig({
         ...structuredClone(DEFAULT_CONFIG),
         headless: true,
@@ -261,7 +266,7 @@ describe("doctor setup hints", () => {
   });
 
   test("reports missing dedicated VibeVoice and Smart-Turn environments", async () => {
-    globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+    globalThis.fetch = unavailableFetch;
     // An empty project root: the developer's real checkout may hold a legacy
     // turn-capable venv (.venv-stt qualifies), which downgrades the missing-env
     // "fail" to a deprecation "warn" and makes the test probe the host machine.
@@ -269,7 +274,7 @@ describe("doctor setup hints", () => {
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       tts: { backend: "vibevoice", port: 18082 },
       turn: { enabled: true, backend: "smart-turn", port: 18087 },
     });
@@ -290,7 +295,7 @@ describe("doctor setup hints", () => {
   });
 
   test("warns once per platform-impossible implicit MLX default off macOS", async () => {
-    globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+    globalThis.fetch = unavailableFetch;
     const config = new RuntimeConfig(structuredClone(DEFAULT_CONFIG));
 
     try {
@@ -312,7 +317,7 @@ describe("doctor setup hints", () => {
   });
 
   test("rejects an explicitly configured local MLX LLM off macOS", async () => {
-    globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+    globalThis.fetch = unavailableFetch;
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       llm: { backend: "mlx-lm", port: 18081 },
@@ -330,12 +335,12 @@ describe("doctor setup hints", () => {
 
   test("reports unsupported STT and TTS values with exact config keys and implemented choices", async () => {
     try {
-      globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+      globalThis.fetch = unavailableFetch;
       const config = new RuntimeConfig({
         ...structuredClone(DEFAULT_CONFIG),
         stt: { backend: "faster-whispr" },
         tts: { backend: "pocket-ttz" },
-        brain: { backend: "ollama" },
+        brain: localBrain,
       });
 
       const checks = await collectChecks(config);
@@ -626,7 +631,7 @@ describe("doctor setup hints", () => {
   });
 
   test("reports unsupported LLM backends instead of claiming a generic runtime is ready", async () => {
-    globalThis.fetch = (() => Promise.resolve(new Response("down", { status: 503 }))) as typeof fetch;
+    globalThis.fetch = unavailableFetch;
 
     try {
       const checks = await collectChecks(configWithLlm({ backend: "ollamaa" }), {
@@ -646,11 +651,11 @@ describe("doctor setup hints", () => {
 
   test("fails ElevenLabs explicitly when its API key is missing", async () => {
     delete process.env.ELEVENLABS_API_KEY;
-    globalThis.fetch = (() => Promise.resolve(new Response("down", { status: 503 }))) as typeof fetch;
+    globalThis.fetch = unavailableFetch;
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       tts: { backend: "elevenlabs", voice: "cloud-id" },
     });
 
@@ -676,7 +681,7 @@ describe("doctor setup hints", () => {
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       tts: { backend: "elevenlabs", voice: "voice/id" },
     });
 
@@ -705,7 +710,7 @@ describe("doctor setup hints", () => {
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       tts: { backend: "elevenlabs", voice: "cloud-id" },
     });
     const started = performance.now();
@@ -733,7 +738,7 @@ describe("doctor setup hints", () => {
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       tts: { backend: "audiocpp", voice: "operator" },
     });
 
@@ -761,7 +766,7 @@ describe("doctor setup hints", () => {
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       stt: { backend: "faster-whisper", host: "gpu.internal", port: 18083, language: "en", vocabulary: ["Cicero", "TypeGPU"] },
       stt_fallback: { backend: "audiocpp" },
     });
@@ -781,12 +786,12 @@ describe("doctor setup hints", () => {
   });
 
   test("warns for an unsupported Whisper primary code but leaves audio.cpp tags alone", async () => {
-    globalThis.fetch = (async () => new Response("down", { status: 503 })) as typeof fetch;
+    globalThis.fetch = unavailableFetch;
     for (const backend of ["faster-whisper", "mlx-whisper"]) {
       const config = new RuntimeConfig({
         ...structuredClone(DEFAULT_CONFIG),
         headless: true,
-        brain: { backend: "ollama" },
+        brain: localBrain,
         stt: { backend, host: "gpu.internal", language: "zz-US" },
         stt_fallback: { backend: "audiocpp", host: "native.internal", language: "zz-US" },
       });
@@ -807,7 +812,7 @@ describe("doctor setup hints", () => {
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       stt: { backend: "faster-whisper", host: "gpu-a.internal", port: 18083 },
       stt_fallback: { backend: "mlx-whisper", host: "gpu-b.internal" },
     });
@@ -832,7 +837,7 @@ describe("doctor setup hints", () => {
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       stt: { backend: "faster-whisper", host: "gpu-a.internal", port: 18083 },
       stt_fallback: { backend: "wyoming", host: "2001:db8::5" },
     });
@@ -858,7 +863,7 @@ describe("doctor setup hints", () => {
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       tts: { backend: "wyoming", host: "speech.internal" },
     });
 
@@ -883,11 +888,11 @@ describe("doctor setup hints", () => {
     mkdirSync(dirname(runtime.serverConfig), { recursive: true });
     writeFileSync(runtime.binary, "fixture");
     writeFileSync(runtime.serverConfig, "{}");
-    globalThis.fetch = (() => Promise.resolve(new Response("down", { status: 503 }))) as typeof fetch;
+    globalThis.fetch = unavailableFetch;
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       tts: { backend: "audiocpp", voice: "operator" },
     });
 
@@ -905,7 +910,7 @@ describe("doctor setup hints", () => {
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
     });
     let command: readonly string[] = [];
     let commandOptions: BoundedCommandOptions | undefined;
@@ -942,11 +947,11 @@ describe("doctor setup hints", () => {
     const python = join(root, ".venv-vibevoice", "bin", "python");
     mkdirSync(dirname(python), { recursive: true });
     writeFileSync(python, "fixture");
-    globalThis.fetch = (() => Promise.resolve(new Response("down", { status: 503 }))) as typeof fetch;
+    globalThis.fetch = unavailableFetch;
     const config = new RuntimeConfig({
       ...structuredClone(DEFAULT_CONFIG),
       headless: true,
-      brain: { backend: "ollama" },
+      brain: localBrain,
       tts: { backend: "vibevoice", port: 18082 },
     });
     let command: readonly string[] = [];
@@ -976,4 +981,33 @@ describe("doctor setup hints", () => {
     expect(tts?.hint).toContain(root);
     expect(checks.find((check) => check.name === "config")?.hint).toContain(join(root, "config.yaml.example"));
   });
+});
+
+test("doctor verifies live mode and compares the running, installed and pinned audio.cpp revisions", async () => {
+  const root = mkdtempSync(join(tmpdir(), "cicero-audio-build-"));
+  cleanupDirs.push(root);
+  const paths = audioCppLocalRuntimePaths(root);
+  for (const path of [paths.binary, paths.serverConfig]) {
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, "fixture");
+  }
+  globalThis.fetch = (async (url: string) => url.endsWith("/health")
+    ? Response.json({ status: "ok", git: "317f9508" })
+    : Response.json({ data: [{ id: "nemotron", mode: "streaming", task: "asr", loaded: true }] })) as unknown as typeof fetch;
+  const raw = structuredClone(DEFAULT_CONFIG);
+  raw.headless = true;
+  raw.stt = { backend: "audiocpp", streaming: true };
+  raw.tts = { backend: "audiocpp" };
+  const checks = await collectChecks(new RuntimeConfig(raw), {
+    projectRoot: root, which: () => null, detectedTerminal: "none",
+    runCommand: async (cmd) => commandResult(cmd, cmd[0] === paths.binary
+      ? "audio.cpp dev\ngit: 5c3becb5 2026-12-12\n" : cmd[0] === "git" ? "54ea3d11".padEnd(40, "0") : ""),
+  });
+  expect(checks.find((c) => c.name === "stt (audiocpp)")?.level).toBe("ok");
+  expect(checks.find((c) => c.name === "tts (audiocpp)")?.level).toBe("fail");
+  const build = checks.find((c) => c.name === "audio.cpp build");
+  expect(build?.level).toBe("warn");
+  expect(build?.detail).toContain("running 317f9508");
+  expect(build?.detail).toContain("installed 5c3becb5");
+  expect(build?.detail).toContain("pinned 54ea3d11");
 });

@@ -1,3 +1,6 @@
+import { redactSecrets } from "../redact";
+import { audioCppSelection, audioCppUsable, createAudioCppInspector } from "../backends/audiocpp-models";
+import { sanitizeLabel } from "../text-utils";
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { describeTextInjection } from "../platform/text-inject-run";
 import { join, dirname } from "node:path";
@@ -272,11 +275,44 @@ async function pythonImportsModules(
   }
 }
 
+/** Compare the active process to the executable and the committed gitlink independently. */
+async function audioCppBuildCheck(
+  root: string,
+  binary: string,
+  running: string | undefined,
+  run: DoctorCommandRunner,
+): Promise<Check | undefined> {
+  const revision = async (command: string[], pattern: RegExp) => {
+    try {
+      const result = await run(command, {
+        timeoutMs: 1500, stdoutLimitBytes: 4096, stderrLimitBytes: 4096, totalLimitBytes: 8192,
+      });
+      if (result.exitCode === 0 && !result.stdout.truncated) return pattern.exec(result.stdout.text)?.[1];
+    } catch { /* Older binaries and packaged installs can lack version information. */ }
+    return undefined;
+  };
+  const [installed, pinned] = await Promise.all([
+    revision([binary, "--version"], /^git:\s+([0-9a-f]{7,40})(?=\s|$)/im),
+    revision(["git", "-C", root, "rev-parse", "HEAD:vendor/audio.cpp"], /^([0-9a-f]{40})\s*$/i),
+  ]);
+  if (!installed && !pinned) return undefined;
+  const differs = (a?: string, b?: string) => Boolean(a && b && !a.startsWith(b) && !b.startsWith(a));
+  const stale = differs(running, installed);
+  const otherBuild = differs(installed, pinned);
+  return {
+    name: "audio.cpp build",
+    level: stale || otherBuild ? "warn" : "ok",
+    detail: `running ${running ?? "unknown"} · installed ${installed ?? "unknown"} · pinned ${pinned?.slice(0, 8) ?? "unknown"}`,
+    hint: stale ? "restart the owning audio.cpp service when idle to use the installed build"
+      : otherBuild ? "verify that the custom build is intentional before provisioning from the pin" : undefined,
+  };
+}
+
 async function checkEngine(
   role: string,
   cfg: (BackendConfig & Pick<TTSProviderConfig, "voice" | "apiKey">) | undefined,
   checks: Check[],
-  options: DoctorCheckOptions = {},
+  options: DoctorCheckOptions & { inspectAudio?: ReturnType<typeof createAudioCppInspector> } = {},
   implicitDefault = false,
 ): Promise<void> {
   if (!cfg?.backend) return;
@@ -307,9 +343,6 @@ async function checkEngine(
     return;
   }
   const sttRole = role.startsWith("stt");
-  if (role === "stt" && (cfg as STTProviderConfig).streaming) {
-    record({ level: "warn", detail: "live browser STT enabled; model mode was not verified", hint: "Nemotron must have mode: streaming in the audio.cpp server model entry" });
-  }
   const ttsRole = role.startsWith("tts");
   // The classifier is an LLM in every respect that matters here: same ports,
   // same defaults, same probes. Only its config key differs.
@@ -414,6 +447,50 @@ async function checkEngine(
     return;
   }
   const host = isRemote(cfg.host) ? cfg.host! : "127.0.0.1";
+  if (cfg.backend === "audiocpp" && (sttRole || ttsRole)) {
+    const selected = audioCppSelection(sttRole ? "stt" : "tts", cfg);
+    const inspect = options.inspectAudio ?? createAudioCppInspector(DOCTOR_HTTP_TIMEOUT_MS, true);
+    const address = httpBase(host, port);
+    const result = await inspect(address, selected);
+    const model = sanitizeLabel(redactSecrets(selected.model), 100);
+    const remote = isRemote(cfg.host);
+    const runtime = audioCppLocalRuntimePaths(root);
+    const reachable = result.state !== "unreachable" || Boolean(result.revision);
+    if (selected.live && !result.mode) {
+      record({ level: "warn", detail: "live browser STT enabled; model mode was not verified",
+        hint: "verify mode: streaming in the audio.cpp server model entry" });
+    }
+    if (reachable || remote) {
+      record({
+        level: audioCppUsable(result) ? "ok" : "fail",
+        detail: `${sanitizeLabel(redactSecrets(address), 180)} · model ${model} · ${result.detail}`,
+        hint: audioCppUsable(result) ? undefined : result.state === "unreachable"
+          ? "check the audio.cpp server address and port"
+          : "check the model ID, task and mode in the server config, then restart audio.cpp",
+      });
+    }
+    if (remote) return;
+    const missing = [
+      !existsSync(runtime.binary) ? `binary ${runtime.binary}` : null,
+      !existsSync(runtime.serverConfig) ? `config ${runtime.serverConfig}` : null,
+    ].filter((item): item is string => item !== null);
+    if (missing.length) {
+      record({
+        level: reachable ? "warn" : "fail",
+        detail: reachable
+          ? `server is up on :${port}, but the daemon cannot relaunch it (${missing.join("; ")})`
+          : `local audio.cpp runtime is incomplete: ${missing.join("; ")}`,
+        hint: "build vendor/audio.cpp and create servers/audiocpp_server.local.json",
+      });
+    } else if (!reachable) {
+      record({ level: "ok", detail: `local binary/config present; daemon will launch it on :${port} at start · model ${model} unverified` });
+    }
+    if (existsSync(runtime.binary) && !checks.some((entry) => entry.name === "audio.cpp build")) {
+      const build = await audioCppBuildCheck(root, runtime.binary, result.revision, runCommand);
+      if (build) checks.push(build);
+    }
+    return;
+  }
   const health = runtimeContract?.healthPath ?? HEALTH_PATH[cfg.backend];
   const up = port && health ? await probe(`${httpBase(host, port)}${health}`) : false;
 
@@ -421,28 +498,6 @@ async function checkEngine(
     record(up
       ? { level: "ok", detail: `remote ${cfg.host}:${port} is healthy` }
       : { level: "fail", detail: `remote ${cfg.host}:${port} not responding`, hint: `start the ${cfg.backend} server on ${cfg.host} or fix host/port in config` });
-    return;
-  }
-
-  if (runtimeContract?.runtime === "local-binary") {
-    const runtime = audioCppLocalRuntimePaths(root);
-    const missing = [
-      !existsSync(runtime.binary) ? `binary ${runtime.binary}` : null,
-      !existsSync(runtime.serverConfig) ? `config ${runtime.serverConfig}` : null,
-    ].filter((item): item is string => item !== null);
-    if (missing.length > 0) {
-      record({
-        level: up ? "warn" : "fail",
-        detail: up
-          ? `server is up on :${port}, but the daemon cannot relaunch it (${missing.join("; ")})`
-          : `local audio.cpp runtime is incomplete: ${missing.join("; ")}`,
-        hint: "build vendor/audio.cpp with the linux-cuda-release preset and create servers/audiocpp_server.local.json",
-      });
-    } else {
-      record(up
-        ? { level: "ok", detail: `running on :${port}` }
-        : { level: "ok", detail: `local binary/config present; daemon will launch it on :${port} at start` });
-    }
     return;
   }
 
@@ -815,8 +870,9 @@ export async function collectChecks(
   }
 
   // -- engines -------------------------------------------------------------
-  await checkEngine("stt", config.sttBackend, checks, options, config.raw.stt === undefined);
-  await checkEngine("stt_fallback", config.sttFallbackBackend ?? undefined, checks, options);
+  const speechOptions = { ...options, inspectAudio: createAudioCppInspector(DOCTOR_HTTP_TIMEOUT_MS, true) };
+  await checkEngine("stt", config.sttBackend, checks, speechOptions, config.raw.stt === undefined);
+  await checkEngine("stt_fallback", config.sttFallbackBackend ?? undefined, checks, speechOptions);
   for (const [name, seat] of [["STT hints", config.sttBackend], ["STT fallback hints", config.sttFallbackBackend]] as const) {
     if (!seat) continue;
     checks.push({
@@ -837,8 +893,8 @@ export async function collectChecks(
       }
     }
   }
-  await checkEngine("tts", config.ttsBackend, checks, options, config.raw.tts === undefined);
-  await checkEngine("tts_fallback", config.ttsFallbackBackend ?? undefined, checks, options);
+  await checkEngine("tts", config.ttsBackend, checks, speechOptions, config.raw.tts === undefined);
+  await checkEngine("tts_fallback", config.ttsFallbackBackend ?? undefined, checks, speechOptions);
   await checkLlm(config.llmBackend, checks, options, config.raw.llm === undefined);
   // The classifier is optional, so absence is silent. Configured-but-unreachable
   // is not: features that depend on it will decline turns, and the operator

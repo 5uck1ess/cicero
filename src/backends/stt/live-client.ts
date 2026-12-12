@@ -13,7 +13,7 @@
  * transport: a model that buffers internally emits nothing until the audio ends
  * and will report 0 deltas-during-audio here. That is a real result, not a bug.
  */
-import { decodeWav } from "../../platform/wav";
+import { decodeWavFile, floatToS16LE, resampleTo16k } from "../../platform/wav";
 import { sanitizeLabel } from "../../text-utils";
 import { LiveSttError, liveSttFailureDetail } from "./live-failure";
 /** Candidate shape shared with the benchmark adapter. */
@@ -83,17 +83,6 @@ const DEFAULT_RESPONSE_LIMITS: LiveStreamResponseLimits = {
 };
 const MAX_CHUNK_LINE_BYTES = 128;
 const MAX_REMOTE_ERROR_CHARS = 512;
-
-/** Float samples in [-1,1] → little-endian 16-bit PCM, the endpoint's default format. */
-function toS16le(samples: Float32Array): Uint8Array {
-  const out = new Uint8Array(samples.length * 2);
-  const view = new DataView(out.buffer);
-  for (let i = 0; i < samples.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]!));
-    view.setInt16(i * 2, Math.round(clamped * 32767), true);
-  }
-  return out;
-}
 
 /**
  * Incremental de-framer for the *response*: the server replies
@@ -324,8 +313,10 @@ export async function transcribeLive(
   const now = options.now ?? (() => performance.now());
   const connect: LiveStreamConnect =
     options.connect ?? ((connectOptions) => Bun.connect(connectOptions));
-  const { samples, sampleRate } = decodeWav(await Bun.file(audioPath).arrayBuffer());
-  const pcm = toS16le(samples);
+  const source = await decodeWavFile(audioPath);
+  const sampleRate = c.model === "nemotron" ? 16000 : source.sampleRate;
+  const samples = sampleRate === source.sampleRate ? source.samples : resampleTo16k(source.samples, source.sampleRate);
+  const pcm = floatToS16LE(samples);
   const audioMs = (samples.length / sampleRate) * 1000;
   const timeoutMs = options.timeoutMs ?? liveStreamTimeoutMs(audioMs);
   const chunkMs = c.chunkMs ?? DEFAULT_CHUNK_MS;

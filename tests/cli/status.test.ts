@@ -608,3 +608,40 @@ describe("configured CLI status", () => {
     ].join("\n"));
   });
 });
+
+test("status shares audio.cpp discovery and distinguishes a live-mode mismatch from a cold voice", async () => {
+  const config = runtimeConfig((raw) => {
+    raw.headless = true;
+    raw.stt = { backend: "audiocpp", streaming: true };
+    raw.tts = { backend: "audiocpp" };
+  });
+  const original = globalThis.fetch;
+  const calls: string[] = [];
+  globalThis.fetch = (async (url: string) => {
+    if (!url.includes(":8092/")) return new Response(null);
+    calls.push(url);
+    return url.endsWith("/health")
+      ? Response.json({ git: "5c3becb5", status: "ok" })
+      : Response.json({ data: [
+        { id: "nemotron", task: "asr", mode: "offline", loaded: true, path: "synthetic-private-path" },
+        { id: "pocket-tts", task: "tts", mode: "offline", loaded: false },
+      ] });
+  }) as unknown as typeof fetch;
+  try {
+    const lines = await collectStatus(config, {
+      inspectDaemon: async () => ({ kind: "absent" }), which: () => null, readPairingState: () => null,
+    });
+    const stt = lines.find((line) => line.name === "STT")!;
+    expect(stt.level).toBe("fail");
+    expect(stt.detail).toContain("nemotron");
+    expect(stt.detail).toContain("mode: streaming");
+    const tts = lines.find((line) => line.name === "TTS")!;
+    expect(tts.level).toBe("info");
+    expect(tts.detail).toContain("registered");
+    expect(tts.detail).toContain("5c3becb5");
+    expect(renderStatus(lines)).not.toContain("synthetic-private-path");
+    expect(calls.sort()).toEqual(["http://localhost:8092/health", "http://localhost:8092/v1/models"]);
+  } finally {
+    globalThis.fetch = original;
+  }
+});
