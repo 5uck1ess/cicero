@@ -63,6 +63,11 @@ The Privacy step wrote one of two modes into `privacy.mode`:
   may be cloud services. The helper and speech still run here, and Telegram and
   task boards still need their own allowance.
 
+In either mode, `cicero doctor` warns when a remote speech provider or fallback
+is configured without `speech` in `privacy.allow`. This also covers enabled
+remote turn detection (`turn.host`) and tone analysis (`tone.host`), which
+receive microphone audio independently of STT.
+
 This is a declared policy, not a firewall. The wizard only offers what the
 policy allows, and `cicero doctor` warns when the config drifts from it (for
 example, a cloud endpoint added by hand in `local` mode). Neither can see what

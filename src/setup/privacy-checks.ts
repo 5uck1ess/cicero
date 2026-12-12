@@ -53,10 +53,14 @@ export function privacyChecks(raw: CiceroConfig): Check[] {
   // Speech stays on this machine in both modes unless privacy.allow has "speech".
   // Fallback seats count: a cloud fallback sends audio exactly when it is used.
   const speech = [["stt", raw.stt], ["stt_fallback", raw.stt_fallback], ["tts", raw.tts], ["tts_fallback", raw.tts_fallback]] as const;
-  const off = speech.filter(([key, c]) => {
+  const off: string[] = speech.filter(([key, c]) => {
     const s = c as { backend?: string; host?: string } | undefined;
     return s && (cloudSpeechBackend(key, s.backend) !== null || (s.host && !loopbackHost(s.host)));
   }).map(([key]) => key);
+  for (const key of ["turn", "tone"] as const) {
+    const processor = raw[key];
+    if (processor?.enabled && processor.host && !loopbackHost(processor.host)) off.push(key);
+  }
   if (off.length && !allow.has("speech")) warn("speech", `Privacy says speech stays on this machine, but ${off.join(" and ")} ${off.length > 1 ? "use" : "uses"} a cloud or remote engine and privacy.allow has no speech.`);
   if (raw.notify?.telegram && !allow.has("telegram")) warn("telegram", "notify.telegram is set, but privacy.allow has no telegram: message text goes to Telegram.");
   if (raw.notify?.kanban?.enabled && !allow.has("board")) warn("board", "notify.kanban is enabled, but privacy.allow has no board: task text goes to the board CLI.");

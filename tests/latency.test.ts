@@ -101,3 +101,10 @@ test("intent duration is a bounded duration, visible in CLI percentiles", () => 
   expect(formatLatency(summarizeLatency([record]))).toContain("web_text  intent  1  432  432");
   expect(record.serverMarksMs).not.toHaveProperty("intent_duration");
 });
+
+test("interruption STT measures recognition separately from cached transcript retrieval", () => {
+  const turn = new LatencyTurn("session", "correction", "web_voice", 1);
+  turn.setBargeStt(283.7);
+  turn.mark("stt", 1);
+  expect(turn.finish()).toMatchObject({ sttMs: 284, sttSource: "barge_batch", serverMarksMs: { stt: 1 } });
+});

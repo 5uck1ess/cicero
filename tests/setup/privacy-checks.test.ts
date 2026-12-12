@@ -87,3 +87,13 @@ test("setupSecrets: typed keys, preset key variables, and any key variable the c
   const env = { MY_CUSTOM_KEY: "customKey4821", OTHER_KEY: "otherKey73920", GROQ_API_KEY: "groqKey558210", SHORT: "abc", UNRELATED: "not-a-key-value" };
   expect(setupSecrets(draft as never, env).sort()).toEqual(["customKey4821", "groqKey558210", "otherKey73920", "typed-key-123"]);
 });
+
+for (const key of ["turn", "tone"]) {
+  for (const mode of ["local", "cloud"]) test(`${mode} mode warns about enabled remote ${key} audio processing`, () => {
+    const remote = { enabled: true, host: "remote.example" };
+    expect(names(cfg({ privacy: { mode }, [key]: { enabled: true, host: "::1" } }))).toEqual([]);
+    expect(names(cfg({ privacy: { mode }, [key]: remote }))).toContain("privacy: speech");
+    expect(names(cfg({ privacy: { mode, allow: ["speech"] }, [key]: remote }))).toEqual([]);
+    expect(names(cfg({ privacy: { mode }, [key]: { ...remote, enabled: false } }))).toEqual([]);
+  });
+}
